@@ -5,7 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 
 import { FeedbackMessage, useFeedback } from '../../components/useFeedback';
 import { useLanguage } from '../../i18n/LanguageProvider';
-import type { TranslationKey } from '../../i18n/translations';
+import type { Language, TranslationKey } from '../../i18n/translations';
 import { apiUrl } from '../../lib/api';
 
 type User = {
@@ -57,6 +57,24 @@ type Settlement = {
   amount: number;
 };
 
+type ActivityMetadata = {
+  expense_description?: string;
+  amount?: number;
+  other_user_name?: string;
+  member_name?: string;
+  group_name?: string;
+  categories_enabled?: boolean;
+};
+
+type Activity = {
+  id: number;
+  action_type: string;
+  actor_name: string;
+  description: string;
+  metadata: ActivityMetadata;
+  created_at: string;
+};
+
 type ConfirmAction =
   | { type: 'delete-member'; userId: number; message: string }
   | { type: 'delete-expense'; expenseId: number; message: string }
@@ -85,7 +103,7 @@ const expenseCategories = [
 ] satisfies { value: string; labelKey: TranslationKey }[];
 
 export default function GroupWorkspace({ section }: Props) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const params = useParams();
   const router = useRouter();
   const groupId = params.id as string;
@@ -95,6 +113,7 @@ export default function GroupWorkspace({ section }: Props) {
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [balances, setBalances] = useState<Balance[]>([]);
   const [settlements, setSettlements] = useState<Settlement[]>([]);
+  const [activities, setActivities] = useState<Activity[]>([]);
 
   const [memberName, setMemberName] = useState('');
   const [description, setDescription] = useState('');
@@ -155,6 +174,84 @@ export default function GroupWorkspace({ section }: Props) {
     value.toLocaleString(undefined, {
       maximumFractionDigits: 2,
     });
+
+  const localeByLanguage: Record<Language, string> = {
+    en: 'en-US',
+    ru: 'ru-RU',
+    kz: 'kk-KZ',
+  };
+
+  const formatActivityDate = (value: string) => {
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+      return '';
+    }
+
+    const now = new Date();
+    const startOfToday = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate()
+    );
+    const startOfActivityDay = new Date(
+      date.getFullYear(),
+      date.getMonth(),
+      date.getDate()
+    );
+    const dayDifference =
+      (startOfToday.getTime() - startOfActivityDay.getTime()) /
+      (1000 * 60 * 60 * 24);
+    const time = date.toLocaleTimeString(localeByLanguage[language], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    if (dayDifference === 0) {
+      return `${t('today')}, ${time}`;
+    }
+
+    if (dayDifference === 1) {
+      return `${t('yesterday')}, ${time}`;
+    }
+
+    return date.toLocaleDateString(localeByLanguage[language], {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
+  };
+
+  const formatActivityText = (activity: Activity) => {
+    const metadata = activity.metadata || {};
+    const memberName = metadata.member_name || activity.actor_name;
+    const expenseDescription =
+      metadata.expense_description || activity.description;
+    const amount = Number(metadata.amount || 0);
+
+    switch (activity.action_type) {
+      case 'group_created':
+        return `${activity.actor_name} ${t('activityCreatedGroup')}`;
+      case 'member_added':
+        return `${memberName} ${t('activityMemberAdded')}`;
+      case 'member_removed':
+        return `${memberName} ${t('activityMemberRemoved')}`;
+      case 'member_joined':
+        return `${activity.actor_name} ${t('activityMemberJoined')}`;
+      case 'expense_added':
+        return `${activity.actor_name} ${t('activityExpenseAdded')} "${expenseDescription}"`;
+      case 'expense_updated':
+        return `${activity.actor_name} ${t('activityExpenseUpdated')} "${expenseDescription}"`;
+      case 'expense_deleted':
+        return `${activity.actor_name} ${t('activityExpenseDeleted')} "${expenseDescription}"`;
+      case 'settlement_created':
+        return `${activity.actor_name} ${t('activitySettlementCreated')} ${formatMoney(amount)} ₸ ${t('activityWith')} ${metadata.other_user_name || ''}`;
+      case 'settings_updated':
+        return t('activitySettingsUpdated');
+      default:
+        return activity.description;
+    }
+  };
 
   const getMemberName = (userId: number) => {
     const member = members.find((currentMember) => currentMember.id === userId);
@@ -263,6 +360,13 @@ export default function GroupWorkspace({ section }: Props) {
     setSettlements(data);
   };
 
+  // Fetch recent activity for current group
+  const fetchActivities = async () => {
+    const res = await fetch(apiUrl(`/groups/${groupId}/activities?limit=10`));
+    const data = await res.json();
+    setActivities(data);
+  };
+
   // Add new member
   const addMember = async () => {
     const cleanName = memberName.trim();
@@ -290,7 +394,11 @@ export default function GroupWorkspace({ section }: Props) {
       const memberData = await memberRes.json();
 
       if (memberData.error || memberData.detail) {
-        memberFeedback.showError(memberData.error || memberData.detail);
+        memberFeedback.showError(
+          memberData.error === 'This member is already in the group'
+            ? t('memberAlreadyExists')
+            : memberData.error || memberData.detail
+        );
         return;
       }
 
@@ -298,6 +406,7 @@ export default function GroupWorkspace({ section }: Props) {
       memberFeedback.showSuccess(t('memberAdded'));
       fetchMembers();
       fetchBalances();
+      fetchActivities();
     } catch {
       memberFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -324,6 +433,7 @@ export default function GroupWorkspace({ section }: Props) {
       fetchMembers();
       fetchExpenses();
       fetchBalances();
+      fetchActivities();
     } catch {
       memberFeedback.showError(t('apiRequestFailed'));
     }
@@ -397,6 +507,7 @@ export default function GroupWorkspace({ section }: Props) {
       resetSplitValues();
       expenseFormFeedback.showSuccess(t('expenseSaved'));
       fetchBalances();
+      fetchActivities();
     } catch {
       expenseFormFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -414,6 +525,7 @@ export default function GroupWorkspace({ section }: Props) {
       setExpenses(expenses.filter((expense) => expense.id !== expenseId));
       expenseListFeedback.showSuccess(t('expenseDeleted'));
       fetchBalances();
+      fetchActivities();
     } catch {
       expenseListFeedback.showError(t('apiRequestFailed'));
     }
@@ -513,6 +625,7 @@ export default function GroupWorkspace({ section }: Props) {
 
       fetchExpenses();
       fetchBalances();
+      fetchActivities();
     } catch {
       expenseListFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -560,6 +673,7 @@ export default function GroupWorkspace({ section }: Props) {
       setGroup(updatedGroup);
       setCategoriesEnabled(updatedGroup.categories_enabled);
       settingsFeedback.showSuccess(t('settingsSaved'));
+      fetchActivities();
     } catch {
       settingsFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -653,6 +767,7 @@ export default function GroupWorkspace({ section }: Props) {
       settlementFeedback.showSuccess(t('settlementRecorded'));
       fetchBalances();
       fetchSettlements();
+      fetchActivities();
     } catch {
       settlementFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -689,13 +804,21 @@ export default function GroupWorkspace({ section }: Props) {
   useEffect(() => {
     const loadGroupPage = async () => {
       try {
-        const [groupRes, membersRes, expensesRes, balancesRes, settlementsRes] =
+        const [
+          groupRes,
+          membersRes,
+          expensesRes,
+          balancesRes,
+          settlementsRes,
+          activitiesRes,
+        ] =
           await Promise.all([
             fetch(apiUrl(`/groups/${groupId}`)),
             fetch(apiUrl(`/groups/${groupId}/members`)),
             fetch(apiUrl('/expenses')),
             fetch(apiUrl(`/groups/${groupId}/balances`)),
             fetch(apiUrl(`/groups/${groupId}/settlements`)),
+            fetch(apiUrl(`/groups/${groupId}/activities?limit=10`)),
           ]);
 
         const [
@@ -704,12 +827,14 @@ export default function GroupWorkspace({ section }: Props) {
           expensesData,
           balancesData,
           settlementsData,
+          activitiesData,
         ] = await Promise.all([
           groupRes.json(),
           membersRes.json(),
           expensesRes.json(),
           balancesRes.json(),
           settlementsRes.json(),
+          activitiesRes.json(),
         ]);
 
         setGroup(groupData);
@@ -722,6 +847,7 @@ export default function GroupWorkspace({ section }: Props) {
         );
         setBalances(balancesData);
         setSettlements(settlementsData);
+        setActivities(activitiesData);
       } catch {
         showPageError(t('unableToLoadGroup'));
       }
@@ -849,6 +975,34 @@ export default function GroupWorkspace({ section }: Props) {
 
                       <p className="text-2xl font-bold mt-2">
                         {formatMoney(settlement.amount)} ₸
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section className="bg-white p-6 rounded-2xl shadow">
+                <h2 className="text-2xl font-semibold mb-4">
+                  {t('recentActivity')}
+                </h2>
+
+                <div className="space-y-4">
+                  {activities.length === 0 && (
+                    <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
+                      {t('noActivityYet')}
+                    </p>
+                  )}
+
+                  {activities.slice(0, 6).map((activity) => (
+                    <div
+                      key={activity.id}
+                      className="border rounded-2xl p-5 bg-gray-50"
+                    >
+                      <p className="font-medium">
+                        {formatActivityText(activity)}
+                      </p>
+                      <p className="mt-2 text-sm text-gray-500">
+                        {formatActivityDate(activity.created_at)}
                       </p>
                     </div>
                   ))}

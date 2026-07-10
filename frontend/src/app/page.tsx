@@ -47,7 +47,10 @@ export default function Home() {
     );
 
     if (codeFromUrl) {
-      window.setTimeout(() => setInviteCode(codeFromUrl.toUpperCase()), 0);
+      window.setTimeout(
+        () => setInviteCode(codeFromUrl.trim().toUpperCase().slice(0, 6)),
+        0
+      );
     }
 
     const loadGroups = async () => {
@@ -85,7 +88,11 @@ export default function Home() {
       const newGroup = await response.json();
 
       if (newGroup.error || newGroup.detail) {
-        groupFormFeedback.showError(newGroup.error || newGroup.detail);
+        groupFormFeedback.showError(
+          newGroup.error === 'You already have a group with this name'
+            ? t('groupWithThisNameExists')
+            : newGroup.error || newGroup.detail
+        );
         return;
       }
 
@@ -123,7 +130,7 @@ export default function Home() {
   };
 
   const joinGroup = async () => {
-    const cleanCode = inviteCode.trim().toUpperCase();
+    const cleanCode = inviteCode.trim().toUpperCase().slice(0, 6);
     const cleanName = joinUserName.trim();
 
     if (cleanCode.length === 0) {
@@ -152,10 +159,14 @@ export default function Home() {
       const data = await response.json();
 
       if (data.error || data.detail) {
+        const errorMessage = data.error || data.detail;
+
         joinGroupFeedback.showError(
-          data.error === 'Invalid invite code'
+          errorMessage === 'Invalid invite code'
             ? t('invalidInviteCode')
-            : data.error || data.detail
+            : errorMessage === 'User name cannot be empty'
+              ? t('userNameCannotBeEmpty')
+              : errorMessage
         );
         return;
       }
@@ -212,8 +223,9 @@ export default function Home() {
               placeholder={t('inviteCode')}
               value={inviteCode}
               onChange={(event) =>
-                setInviteCode(event.target.value.toUpperCase())
+                setInviteCode(event.target.value.trim().toUpperCase().slice(0, 6))
               }
+              maxLength={6}
             />
 
             <input

@@ -1,4 +1,6 @@
-from sqlalchemy import Boolean, Column, Integer, String, ForeignKey, Float
+from datetime import datetime, timezone
+
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String
 from backend.database import Base
 
 class User(Base):
@@ -35,6 +37,7 @@ class Expense(Base):
     description = Column(String, nullable=False)
     split_type = Column(String, nullable=False, default="equal")
     category = Column(String, nullable=False, default="Other")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class ExpenseParticipant(Base):
@@ -53,3 +56,16 @@ class Settlement(Base):
     from_user = Column(Integer, ForeignKey("users.id"))
     to_user = Column(Integer, ForeignKey("users.id"))
     amount = Column(Float, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class Activity(Base):
+    __tablename__ = "activities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_id = Column(Integer, ForeignKey("groups.id"))
+    action_type = Column(String, nullable=False)
+    actor_name = Column(String, nullable=False)
+    description = Column(String, nullable=False)
+    details = Column("metadata", JSON, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

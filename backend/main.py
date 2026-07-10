@@ -1,16 +1,17 @@
 import os
 import random
 import string
+from datetime import datetime, timezone
 from typing import Literal, Optional, Union
 
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
 from backend.database import Base, engine, SessionLocal
-from backend.models import User, Group, GroupMember, Expense, ExpenseParticipant, Settlement
+from backend.models import Activity, User, Group, GroupMember, Expense, ExpenseParticipant, Settlement
 
 app = FastAPI(title="Bolu API")
 
@@ -45,6 +46,18 @@ def ensure_runtime_columns():
             text(
                 "ALTER TABLE expenses "
                 "ADD COLUMN IF NOT EXISTS category VARCHAR NOT NULL DEFAULT 'Other'"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE expenses "
+                "ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE settlements "
+                "ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"
             )
         )
         connection.execute(
@@ -130,6 +143,47 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def get_user_name(db: Session, user_id: int):
+    user = db.query(User).filter(User.id == user_id).first()
+    return user.name if user else f"User #{user_id}"
+
+
+def record_activity(
+    db: Session,
+    group_id: int,
+    action_type: str,
+    actor_name: str,
+    description: str,
+    details: Optional[dict] = None
+):
+    activity = Activity(
+        group_id=group_id,
+        action_type=action_type,
+        actor_name=actor_name,
+        description=description,
+        details=details or {},
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(activity)
+    return activity
+
+
+def serialize_activity(activity: Activity):
+    created_at = activity.created_at
+
+    if created_at and created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+
+    return {
+        "id": activity.id,
+        "action_type": activity.action_type,
+        "actor_name": activity.actor_name,
+        "description": activity.description,
+        "metadata": activity.details or {},
+        "created_at": created_at.isoformat() if created_at else None,
+    }
 
 
 def generate_invite_code(db: Session):
@@ -383,6 +437,16 @@ def create_group(name: str, created_by: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(group)
 
+    record_activity(
+        db,
+        group.id,
+        "group_created",
+        get_user_name(db, created_by),
+        f"Created group {group.name}",
+        {"group_name": group.name},
+    )
+    db.commit()
+
     return group
 
 
@@ -421,6 +485,29 @@ def join_group_by_invite_code(
     if group is None:
         return {"error": "Invalid invite code"}
 
+    existing_named_member = (
+        db.query(User)
+        .join(GroupMember, User.id == GroupMember.user_id)
+        .filter(GroupMember.group_id == group.id)
+        .filter(func.lower(User.name) == clean_name.lower())
+        .first()
+    )
+
+    if existing_named_member:
+        return {
+            "message": "You are already a member of this group",
+            "already_member": True,
+            "group": {
+                "id": group.id,
+                "name": group.name,
+                "invite_code": group.invite_code,
+            },
+            "user": {
+                "id": existing_named_member.id,
+                "name": existing_named_member.name,
+            },
+        }
+
     user = db.query(User).filter(User.name == clean_name).first()
 
     if user is None:
@@ -455,6 +542,14 @@ def join_group_by_invite_code(
 
     member = GroupMember(group_id=group.id, user_id=user.id)
     db.add(member)
+    record_activity(
+        db,
+        group.id,
+        "member_joined",
+        user.name,
+        f"{user.name} joined the group",
+        {"member_name": user.name},
+    )
     db.commit()
 
     return {
@@ -502,6 +597,14 @@ def update_group_settings(
     if settings.categories_enabled is not None:
         group.categories_enabled = settings.categories_enabled
 
+    record_activity(
+        db,
+        group.id,
+        "settings_updated",
+        group.name,
+        "Updated group settings",
+        {"categories_enabled": group.categories_enabled},
+    )
     db.commit()
     db.refresh(group)
 
@@ -526,6 +629,7 @@ def delete_group(group_id: int, db: Session = Depends(get_db)):
     db.query(Expense).filter(Expense.group_id == group_id).delete()
     db.query(GroupMember).filter(GroupMember.group_id == group_id).delete()
     db.query(Settlement).filter(Settlement.group_id == group_id).delete()
+    db.query(Activity).filter(Activity.group_id == group_id).delete()
 
     db.delete(group)
     db.commit()
@@ -534,6 +638,11 @@ def delete_group(group_id: int, db: Session = Depends(get_db)):
 
 @app.post("/groups/{group_id}/members/{user_id}")
 def add_member_to_group(group_id: int, user_id: int, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.id == user_id).first()
+
+    if user is None:
+        return {"error": "User not found"}
+
     existing_member = (
         db.query(GroupMember)
         .filter(
@@ -546,9 +655,28 @@ def add_member_to_group(group_id: int, user_id: int, db: Session = Depends(get_d
     if existing_member:
         return {"error": "This member is already in the group"}
 
+    existing_named_member = (
+        db.query(User)
+        .join(GroupMember, User.id == GroupMember.user_id)
+        .filter(GroupMember.group_id == group_id)
+        .filter(func.lower(User.name) == user.name.lower())
+        .first()
+    )
+
+    if existing_named_member:
+        return {"error": "This member is already in the group"}
+
     member = GroupMember(group_id=group_id, user_id=user_id)
 
     db.add(member)
+    record_activity(
+        db,
+        group_id,
+        "member_added",
+        user.name,
+        f"{user.name} was added to the group",
+        {"member_name": user.name},
+    )
     db.commit()
     db.refresh(member)
 
@@ -597,7 +725,18 @@ def delete_member_from_group(group_id: int, user_id: int, db: Session = Depends(
         if participant:
             return {"error": "Cannot remove member because they are part of an expense"}
 
+    removed_user = db.query(User).filter(User.id == user_id).first()
+    removed_name = removed_user.name if removed_user else f"User #{user_id}"
+
     db.delete(member)
+    record_activity(
+        db,
+        group_id,
+        "member_removed",
+        removed_name,
+        f"{removed_name} was removed from the group",
+        {"member_name": removed_name},
+    )
     db.commit()
 
     return {"message": "Member removed from group"}
@@ -612,6 +751,25 @@ def get_group_members(group_id: int, db: Session = Depends(get_db)):
     )
 
     return members
+
+
+@app.get("/groups/{group_id}/activities")
+def get_group_activities(
+    group_id: int,
+    limit: int = 20,
+    db: Session = Depends(get_db)
+):
+    safe_limit = max(1, min(limit, 50))
+    activities = (
+        db.query(Activity)
+        .filter(Activity.group_id == group_id)
+        .order_by(Activity.created_at.desc(), Activity.id.desc())
+        .limit(safe_limit)
+        .all()
+    )
+
+    return [serialize_activity(activity) for activity in activities]
+
 
 @app.post("/expenses")
 def create_expense(expense: ExpenseCreate, db: Session = Depends(get_db)):
@@ -642,6 +800,18 @@ def create_expense(expense: ExpenseCreate, db: Session = Depends(get_db)):
         )
         db.add(participant)
 
+    payer_name = get_user_name(db, expense.paid_by)
+    record_activity(
+        db,
+        new_expense.group_id,
+        "expense_added",
+        payer_name,
+        f'{payer_name} added expense "{new_expense.description}"',
+        {
+            "expense_description": new_expense.description,
+            "amount": new_expense.amount,
+        },
+    )
     db.commit()
 
     return serialize_expense(new_expense, db)
@@ -688,6 +858,20 @@ def update_expense(
     db.commit()
     db.refresh(expense)
 
+    actor_name = get_user_name(db, expense.paid_by)
+    record_activity(
+        db,
+        expense.group_id,
+        "expense_updated",
+        actor_name,
+        f'{actor_name} updated expense "{expense.description}"',
+        {
+            "expense_description": expense.description,
+            "amount": expense.amount,
+        },
+    )
+    db.commit()
+
     return serialize_expense(expense, db)
 
 @app.get("/expenses")
@@ -702,11 +886,27 @@ def delete_expense(expense_id: int, db: Session = Depends(get_db)):
     if expense is None:
         return {"error": "Expense not found"}
 
+    actor_name = get_user_name(db, expense.paid_by)
+    group_id = expense.group_id
+    expense_description = expense.description
+    expense_amount = expense.amount
+
     db.query(ExpenseParticipant).filter(
         ExpenseParticipant.expense_id == expense_id
     ).delete()
 
     db.delete(expense)
+    record_activity(
+        db,
+        group_id,
+        "expense_deleted",
+        actor_name,
+        f'{actor_name} deleted expense "{expense_description}"',
+        {
+            "expense_description": expense_description,
+            "amount": expense_amount,
+        },
+    )
     db.commit()
 
     return {"message": "Expense deleted"}
@@ -769,6 +969,19 @@ def create_settlement(settlement: SettlementCreate, db: Session = Depends(get_db
     )
 
     db.add(new_settlement)
+    from_user_name = get_user_name(db, settlement.from_user)
+    to_user_name = get_user_name(db, settlement.to_user)
+    record_activity(
+        db,
+        settlement.group_id,
+        "settlement_created",
+        from_user_name,
+        f"{from_user_name} settled {settlement.amount} with {to_user_name}",
+        {
+            "amount": settlement.amount,
+            "other_user_name": to_user_name,
+        },
+    )
     db.commit()
     db.refresh(new_settlement)
 
