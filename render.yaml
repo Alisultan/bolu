@@ -2,10 +2,20 @@ services:
   - type: web
     name: bolu-api
     runtime: python
+    plan: free
+    region: frankfurt
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
+      # Paste your Neon connection string when Render asks for it.
       - key: DATABASE_URL
         sync: false
+      # Your Vercel address, e.g. https://bolu.vercel.app (can be added later).
       - key: FRONTEND_URL
         sync: false
+      # Signs the sign-in tokens. Render generates a random value once.
+      - key: SECRET_KEY
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: 3.11.9
