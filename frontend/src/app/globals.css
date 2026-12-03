@@ -23,4 +23,15 @@ body {
   background: var(--background);
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
+  /* Keep content clear of the notch and home indicator in the phone apps. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background-color: #f3f4f6;
+}
+
+/* Tailwind's default placeholder colour uses color-mix(), which older Android
+   WebViews don't support, leaving placeholders invisible. */
+input::placeholder,
+textarea::placeholder {
+  color: #9ca3af;
 }

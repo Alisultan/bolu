@@ -8,6 +8,7 @@ import { FeedbackMessage, useFeedback } from './components/useFeedback';
 import { useLanguage } from './i18n/LanguageProvider';
 import { LanguageSwitcher } from './i18n/LanguageSwitcher';
 import { apiUrl } from './lib/api';
+import { groupHref } from './lib/routes';
 
 type Group = {
   id: number;
@@ -174,7 +175,7 @@ export default function Home() {
       joinGroupFeedback.showSuccess(
         data.already_member ? t('youAreAlreadyMember') : t('joinedGroup')
       );
-      router.push(`/groups/${data.group.id}`);
+      router.push(groupHref(data.group.id));
     } catch {
       joinGroupFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -270,7 +271,7 @@ export default function Home() {
                 key={group.id}
                 className="border rounded p-4 flex justify-between items-center"
               >
-                <Link href={`/groups/${group.id}`} className="flex-1">
+                <Link href={groupHref(group.id)} className="flex-1">
                   {group.name}
                 </Link>
 
