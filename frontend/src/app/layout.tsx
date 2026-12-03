@@ -17,8 +17,16 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Bolu",
-  description: "Split expenses with friends and family",
+  title: "Bolu: Split expenses with family and friends",
+  description:
+    "Split trips, rent and dinners with family and friends. Every person sees their balances in their own currency. Kazakh, Russian and English.",
+  applicationName: "Bolu",
+  appleWebApp: { capable: true, title: "Bolu", statusBarStyle: "default" },
+  openGraph: {
+    title: "Bolu: Split expenses with family and friends",
+    description: "Who paid, who owes whom, in any currency. Free, in Kazakh, Russian and English.",
+    type: "website",
+  },
 };
 
 export const viewport: Viewport = {

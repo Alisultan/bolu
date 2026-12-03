@@ -12,6 +12,7 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  CircleHelp,
   Copy,
   Download,
   MessageCircle,
@@ -1660,6 +1661,17 @@ export default function GroupWorkspace({ section }: Props) {
               <FeedbackMessage feedback={settingsFeedback.feedback} />
             </div>
           </section>
+
+          <Link
+            href="/help"
+            className="card flex items-center gap-3 transition hover:bg-slate-50"
+          >
+            <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700">
+              <CircleHelp size={20} />
+            </span>
+            <span className="flex-1 font-semibold">{t('howToUse')}</span>
+            <span className="text-slate-300">›</span>
+          </Link>
 
           <section className="card">
             <h2 className="card-title mb-2">{t('exportCsv')}</h2>

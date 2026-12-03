@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ChevronLeft, KeyRound, LogOut, ShieldCheck, Trash2 } from 'lucide-react';
+import { ChevronLeft, CircleHelp, KeyRound, LogOut, ShieldCheck, Trash2 } from 'lucide-react';
 
 import { useAuth, type CurrentUser } from '../components/AuthProvider';
 import { currencyLabel, useCurrency } from '../components/CurrencyProvider';
@@ -224,6 +224,10 @@ export default function AccountPage() {
             <LogOut size={18} />
             {t('signOut')}
           </button>
+          <Link href="/help" className="btn btn-secondary w-full">
+            <CircleHelp size={18} />
+            {t('howToUse')}
+          </Link>
           <Link href="/privacy" className="btn btn-secondary w-full">
             <ShieldCheck size={18} />
             {t('privacyPolicy')}

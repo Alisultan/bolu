@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight, LogIn, Plus, Trash2, UserRound, Wallet } from 'lucide-react';
+import { ChevronRight, CircleHelp, LogIn, Plus, Trash2, UserRound, Wallet } from 'lucide-react';
 
 import { useAuth } from './components/AuthProvider';
 import { Avatar, Money, Sheet } from './components/ui';
@@ -145,6 +145,13 @@ export default function Home() {
               <div className="rounded-full bg-white/90">
                 <LanguageSwitcher />
               </div>
+              <Link
+                href="/help"
+                aria-label={t('howToUse')}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 transition hover:bg-white/25"
+              >
+                <CircleHelp size={18} />
+              </Link>
               <Link
                 href="/account"
                 aria-label={t('account')}

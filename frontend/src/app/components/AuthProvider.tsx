@@ -9,6 +9,7 @@ import {
   useState,
 } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { Capacitor } from '@capacitor/core';
 
 import { api, apiError, getToken, setToken, setUnauthorizedHandler } from '../lib/api';
 
@@ -29,7 +30,7 @@ type AuthContextValue = {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 // Pages anyone can open without signing in.
-const publicPaths = ['/login', '/privacy'];
+const publicPaths = ['/login', '/privacy', '/welcome', '/help'];
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
@@ -40,6 +41,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const goToLogin = useCallback(() => {
     const next = `${window.location.pathname}${window.location.search}`;
+
+    // On the website, visitors who aren't signed in see the welcome page first.
+    if (next === '/' && !Capacitor.isNativePlatform()) {
+      router.replace('/welcome');
+      return;
+    }
+
     router.replace(
       next && next !== '/' && !next.startsWith('/login')
         ? `/login?next=${encodeURIComponent(next)}`

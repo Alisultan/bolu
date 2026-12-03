@@ -1,6 +1,7 @@
 'use client';
 
 import { Suspense, useState } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { LogIn, UserPlus, Wallet } from 'lucide-react';
 
@@ -28,7 +29,9 @@ function Login() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const next = searchParams.get('next');
-  const [mode, setMode] = useState<Mode>('signIn');
+  const [mode, setMode] = useState<Mode>(
+    searchParams.get('mode') === 'signup' ? 'signUp' : 'signIn'
+  );
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -162,6 +165,15 @@ function Login() {
               </button>
             </p>
           </form>
+
+          <p className="mt-4 flex justify-center gap-4 text-sm text-emerald-50">
+            <Link href="/help" className="underline-offset-2 hover:underline">
+              {t('howToUse')}
+            </Link>
+            <Link href="/privacy" className="underline-offset-2 hover:underline">
+              {t('privacyPolicy')}
+            </Link>
+          </p>
         </div>
       </div>
     </div>
