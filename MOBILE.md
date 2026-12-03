@@ -44,6 +44,32 @@ NEXT_PUBLIC_API_URL=http://localhost:8000 npm run android
 Debug builds allow plain `http://` (see `android/app/src/debug/AndroidManifest.xml`);
 release builds only allow `https://`.
 
+## Run on the iPhone simulator
+
+```bash
+cd frontend
+NEXT_PUBLIC_API_URL=http://localhost:8000 npm run ios
+```
+
+The simulator shares your Mac's network, so `localhost:8000` reaches the local backend.
+
+## App icon and splash screen
+
+The source images are in `frontend/assets/`. After changing them, regenerate:
+
+```bash
+cd frontend
+npx capacitor-assets generate --android --ios --iconBackgroundColor '#0f8a6e' --splashBackgroundColor '#0f8a6e'
+```
+
+## iCloud "file 2" copies
+
+This project sits in an iCloud-synced Desktop folder. iCloud sometimes leaves
+copies like `index 2.html` or `config 3.xml`, and Android refuses to build with
+them. `npm run build:mobile` deletes them automatically
+(`scripts/remove-sync-duplicates.sh`). Moving the project out of Desktop and
+Documents (for example to `~/Projects/bolu`) avoids the problem entirely.
+
 ## Build against the hosted backend
 
 ```bash
@@ -60,7 +86,6 @@ Then build and sign the release from Android Studio or Xcode.
 
 - Host the backend and database (see `DEPLOYMENT.md`).
 - Add accounts/sign-in: today anyone with the API address can see all groups.
-- App icon and splash screen (`npx @capacitor/assets generate`).
 - Universal links / App Links, so tapping an invite link opens the app.
 - Confirm the app id `kz.bolu.app` in `capacitor.config.ts` (it can't change
   after the first store upload).
