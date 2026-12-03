@@ -6,7 +6,7 @@
 cd "$(dirname "$0")/.." || exit 1
 
 for dir in out .next android/app/src/main/assets/public android/app/src/main/res/xml \
-  android/capacitor-cordova-android-plugins ios/App/App/public; do
-  [ -d "$dir" ] && find "$dir" -depth -name '* [0-9]*' -exec rm -rf {} +
+  android/capacitor-cordova-android-plugins ios/App/App/public ios/App/App; do
+  [ -d "$dir" ] && find "$dir" -maxdepth 6 -depth -name '* [0-9]*' -exec rm -rf {} +
 done
 exit 0
