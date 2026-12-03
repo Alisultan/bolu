@@ -8,6 +8,11 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
+    # Registered people have an email and password. People added to a group by
+    # name only ("placeholders") have neither until they join and claim the spot.
+    email = Column(String, unique=True, index=True, nullable=True)
+    password_hash = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class Group(Base):
@@ -17,6 +22,7 @@ class Group(Base):
     name = Column(String, nullable=False)
     created_by = Column(Integer, ForeignKey("users.id"))
     categories_enabled = Column(Boolean, nullable=False, default=False)
+    simplify_debts = Column(Boolean, nullable=False, default=True)
     invite_code = Column(String, unique=True, index=True, nullable=False)
 
 
@@ -37,6 +43,10 @@ class Expense(Base):
     description = Column(String, nullable=False)
     split_type = Column(String, nullable=False, default="equal")
     category = Column(String, nullable=False, default="Other")
+    notes = Column(String, nullable=True)
+    # The day the money was spent (chosen by the user); created_at is when it was entered.
+    expense_date = Column(DateTime(timezone=True), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
