@@ -1,8 +1,9 @@
+import calendar
 import os
 import random
 import re
 import string
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -19,10 +20,18 @@ from backend.auth import (
     serialize_user,
     verify_password,
 )
+from backend.currency import (
+    SUPPORTED_CURRENCIES,
+    ExchangeRates,  # noqa: F401  (registers the table before create_all)
+    convert,
+    get_rates,
+    normalize_currency,
+)
 from backend.database import Base, SessionLocal, engine
 from backend.models import (
     Activity,
     Expense,
+    ExpenseComment,
     ExpenseParticipant,
     Group,
     GroupMember,
@@ -69,12 +78,18 @@ def ensure_runtime_columns():
         "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS notes VARCHAR",
         "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS expense_date TIMESTAMP WITH TIME ZONE",
         "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)",
+        "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS currency VARCHAR NOT NULL DEFAULT 'KZT'",
+        "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS repeat VARCHAR NOT NULL DEFAULT 'none'",
+        "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS repeat_next TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS receipt TEXT",
         "ALTER TABLE settlements ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP",
+        "ALTER TABLE settlements ADD COLUMN IF NOT EXISTS currency VARCHAR NOT NULL DEFAULT 'KZT'",
         "ALTER TABLE groups ADD COLUMN IF NOT EXISTS categories_enabled BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE groups ADD COLUMN IF NOT EXISTS simplify_debts BOOLEAN NOT NULL DEFAULT TRUE",
         "ALTER TABLE groups ADD COLUMN IF NOT EXISTS invite_code VARCHAR",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS currency VARCHAR NOT NULL DEFAULT 'KZT'",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email_unique ON users(email)",
         "ALTER TABLE expense_participants ADD COLUMN IF NOT EXISTS share_amount DOUBLE PRECISION NOT NULL DEFAULT 0",
@@ -101,6 +116,9 @@ def ensure_runtime_columns():
 
 ensure_runtime_columns()
 
+MAX_RECEIPT_CHARS = 2_000_000  # about 1.5 MB of JPEG
+MAX_COMMENT_CHARS = 1000
+
 
 # ---------------------------------------------------------------------------
 # Request bodies
@@ -111,6 +129,7 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+    currency: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
@@ -119,7 +138,17 @@ class LoginRequest(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    name: str
+    name: Optional[str] = None
+    currency: Optional[str] = None
+
+
+class PasswordChange(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class AccountDelete(BaseModel):
+    password: str
 
 
 class GroupCreate(BaseModel):
@@ -137,27 +166,27 @@ class ExpenseParticipantInput(BaseModel):
     percentage: Optional[float] = None
 
 
-class ExpenseCreate(BaseModel):
+class ExpenseFields(BaseModel):
+    paid_by: int
+    amount: float
+    description: str
+    category: str = "Other"
+    currency: Optional[str] = None
+    notes: Optional[str] = None
+    expense_date: Optional[datetime] = None
+    repeat: Literal["none", "weekly", "monthly"] = "none"
+    # A JPEG data URL. On update: None keeps the current photo, "" removes it.
+    receipt: Optional[str] = None
+    split_type: Literal["equal", "percentage", "exact"] = "equal"
+    participants: list[Union[int, ExpenseParticipantInput]]
+
+
+class ExpenseCreate(ExpenseFields):
     group_id: int
-    paid_by: int
-    amount: float
-    description: str
-    category: str = "Other"
-    notes: Optional[str] = None
-    expense_date: Optional[datetime] = None
-    split_type: Literal["equal", "percentage", "exact"] = "equal"
-    participants: list[Union[int, ExpenseParticipantInput]]
 
 
-class ExpenseUpdate(BaseModel):
-    paid_by: int
-    amount: float
-    description: str
-    category: str = "Other"
-    notes: Optional[str] = None
-    expense_date: Optional[datetime] = None
-    split_type: Literal["equal", "percentage", "exact"] = "equal"
-    participants: list[Union[int, ExpenseParticipantInput]]
+class ExpenseUpdate(ExpenseFields):
+    pass
 
 
 class GroupSettingsUpdate(BaseModel):
@@ -177,6 +206,12 @@ class SettlementCreate(BaseModel):
     from_user: int
     to_user: int
     amount: float
+    # The currency the amount is in; defaults to the signed-in person's currency.
+    currency: Optional[str] = None
+
+
+class CommentCreate(BaseModel):
+    text: str
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +243,10 @@ def iso(value: Optional[datetime]):
     return value.isoformat() if value else None
 
 
+def money(value: float) -> float:
+    return round(value + 0.0, 2)
+
+
 def is_member(db: Session, group_id: int, user_id: int) -> bool:
     return (
         db.query(GroupMember)
@@ -225,6 +264,15 @@ def get_group_for_member(db: Session, group_id: int, user: User) -> Group:
         raise HTTPException(status_code=404, detail="Group not found")
 
     return group
+
+
+def get_expense_for_member(db: Session, expense_id: int, user: User) -> Expense:
+    expense = db.query(Expense).filter(Expense.id == expense_id).first()
+
+    if expense is None or not is_member(db, expense.group_id, user.id):
+        raise HTTPException(status_code=404, detail="Expense not found")
+
+    return expense
 
 
 def group_member_ids(db: Session, group_id: int) -> set[int]:
@@ -346,7 +394,7 @@ def normalize_participants(
         raise HTTPException(status_code=400, detail="Participants must be unique")
 
     if split_type == "equal":
-        # Split to the tiyn so the shares add up exactly to the amount.
+        # Split to the cent so the shares add up exactly to the amount.
         cents = round(amount * 100)
         base, remainder = divmod(cents, len(normalized))
         return [
@@ -415,7 +463,14 @@ def validate_expense_people(db: Session, group_id: int, paid_by: int, splits: li
         raise HTTPException(status_code=400, detail="Choose at least one participant")
 
 
-def serialize_expense(expense: Expense, db: Session):
+def validate_receipt(receipt: Optional[str]):
+    if receipt and (
+        not receipt.startswith("data:image/") or len(receipt) > MAX_RECEIPT_CHARS
+    ):
+        raise HTTPException(status_code=400, detail="The receipt photo is too large or not an image")
+
+
+def serialize_expense(expense: Expense, db: Session, comment_counts: Optional[dict] = None):
     participants = (
         db.query(ExpenseParticipant, User)
         .outerjoin(User, User.id == ExpenseParticipant.user_id)
@@ -423,15 +478,27 @@ def serialize_expense(expense: Expense, db: Session):
         .all()
     )
 
+    if comment_counts is None:
+        comment_count = (
+            db.query(ExpenseComment).filter(ExpenseComment.expense_id == expense.id).count()
+        )
+    else:
+        comment_count = comment_counts.get(expense.id, 0)
+
     return {
         "id": expense.id,
         "group_id": expense.group_id,
         "paid_by": expense.paid_by,
         "amount": expense.amount,
+        "currency": expense.currency or "KZT",
         "description": expense.description,
         "category": expense.category or "Other",
         "notes": expense.notes or "",
         "split_type": expense.split_type,
+        "repeat": expense.repeat or "none",
+        "repeat_next": iso(expense.repeat_next),
+        "has_receipt": bool(expense.receipt),
+        "comment_count": comment_count,
         "expense_date": iso(expense.expense_date or expense.created_at),
         "created_at": iso(expense.created_at),
         "participants": [
@@ -445,12 +512,121 @@ def serialize_expense(expense: Expense, db: Session):
     }
 
 
-def calculate_net_balances(group_id: int, db: Session) -> dict[int, float]:
-    """Net position per member: positive means the group owes them money."""
+# ---------------------------------------------------------------------------
+# Recurring expenses
+# ---------------------------------------------------------------------------
+
+
+def next_occurrence(date: datetime, repeat: str) -> datetime:
+    if repeat == "weekly":
+        return date + timedelta(days=7)
+
+    # Monthly: same day next month, or the month's last day (31 Jan -> 28 Feb).
+    month = date.month % 12 + 1
+    year = date.year + (1 if date.month == 12 else 0)
+    day = min(date.day, calendar.monthrange(year, month)[1])
+    return date.replace(year=year, month=month, day=day)
+
+
+def create_due_recurring_expenses(db: Session, group_id: int):
+    """Add the copies of recurring expenses that have come due since last time."""
+    now = datetime.now(timezone.utc)
+    due = (
+        db.query(Expense)
+        .filter(
+            Expense.group_id == group_id,
+            Expense.repeat != "none",
+            Expense.repeat_next != None,  # noqa: E711
+            Expense.repeat_next <= now,
+        )
+        .all()
+    )
+
+    if not due:
+        return
+
+    member_ids = group_member_ids(db, group_id)
+
+    for template in due:
+        participants = (
+            db.query(ExpenseParticipant)
+            .filter(ExpenseParticipant.expense_id == template.id)
+            .all()
+        )
+        current = template
+        created = 0
+
+        # Catch up on every missed period, but never run away (max 60 copies).
+        while (
+            current.repeat_next is not None
+            and as_utc(current.repeat_next) <= now
+            and created < 60
+        ):
+            if template.paid_by not in member_ids or any(
+                p.user_id not in member_ids for p in participants
+            ):
+                current.repeat = "none"
+                current.repeat_next = None
+                break
+
+            due_date = as_utc(current.repeat_next)
+            copy = Expense(
+                group_id=template.group_id,
+                paid_by=template.paid_by,
+                amount=template.amount,
+                currency=template.currency,
+                description=template.description,
+                category=template.category,
+                notes=template.notes,
+                split_type=template.split_type,
+                expense_date=due_date,
+                created_by=template.created_by,
+                repeat=current.repeat,
+                repeat_next=next_occurrence(due_date, current.repeat),
+            )
+            db.add(copy)
+            db.flush()
+
+            for participant in participants:
+                db.add(
+                    ExpenseParticipant(
+                        expense_id=copy.id,
+                        user_id=participant.user_id,
+                        share_amount=participant.share_amount,
+                    )
+                )
+
+            # Only the newest copy carries the schedule forward.
+            current.repeat = "none"
+            current.repeat_next = None
+            record_activity(
+                db, group_id, "expense_added", "Bolu",
+                f'Repeated expense "{copy.description}"',
+                {
+                    "expense_description": copy.description,
+                    "amount": copy.amount,
+                    "currency": copy.currency,
+                    "recurring": True,
+                },
+            )
+            current = copy
+            created += 1
+
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Balances (worked out in USD, shown in each person's currency)
+# ---------------------------------------------------------------------------
+
+
+def calculate_net_balances_usd(group_id: int, db: Session, rates: dict) -> dict[int, float]:
+    """Net position per member in USD: positive means the group owes them."""
     net: dict[int, float] = {user_id: 0.0 for user_id in group_member_ids(db, group_id)}
 
     expenses = db.query(Expense).filter(Expense.group_id == group_id).all()
-    expense_ids = [expense.id for expense in expenses]
+    currency_by_expense = {expense.id: expense.currency or "KZT" for expense in expenses}
+    expense_ids = list(currency_by_expense)
     participants = (
         db.query(ExpenseParticipant)
         .filter(ExpenseParticipant.expense_id.in_(expense_ids))
@@ -460,19 +636,24 @@ def calculate_net_balances(group_id: int, db: Session) -> dict[int, float]:
     )
 
     for expense in expenses:
-        net[expense.paid_by] = net.get(expense.paid_by, 0) + expense.amount
+        net[expense.paid_by] = net.get(expense.paid_by, 0) + convert(
+            expense.amount, expense.currency or "KZT", "USD", rates
+        )
 
     for participant in participants:
-        net[participant.user_id] = net.get(participant.user_id, 0) - participant.share_amount
+        net[participant.user_id] = net.get(participant.user_id, 0) - convert(
+            participant.share_amount, currency_by_expense[participant.expense_id], "USD", rates
+        )
 
     for settlement in db.query(Settlement).filter(Settlement.group_id == group_id).all():
-        net[settlement.from_user] = net.get(settlement.from_user, 0) + settlement.amount
-        net[settlement.to_user] = net.get(settlement.to_user, 0) - settlement.amount
+        amount = convert(settlement.amount, settlement.currency or "KZT", "USD", rates)
+        net[settlement.from_user] = net.get(settlement.from_user, 0) + amount
+        net[settlement.to_user] = net.get(settlement.to_user, 0) - amount
 
-    return {user_id: round(amount, 2) for user_id, amount in net.items()}
+    return net
 
 
-def calculate_pairwise_balances(group_id: int, db: Session) -> dict[tuple[int, int], float]:
+def calculate_pairwise_balances_usd(group_id: int, db: Session, rates: dict):
     """Who owes whom, keeping each pair of people separate."""
     balances: dict[tuple[int, int], float] = {}
 
@@ -486,11 +667,15 @@ def calculate_pairwise_balances(group_id: int, db: Session) -> dict[tuple[int, i
         for participant in participants:
             if participant.user_id != expense.paid_by:
                 key = (participant.user_id, expense.paid_by)
-                balances[key] = balances.get(key, 0) + participant.share_amount
+                balances[key] = balances.get(key, 0) + convert(
+                    participant.share_amount, expense.currency or "KZT", "USD", rates
+                )
 
     for settlement in db.query(Settlement).filter(Settlement.group_id == group_id).all():
         key = (settlement.from_user, settlement.to_user)
-        balances[key] = balances.get(key, 0) - settlement.amount
+        balances[key] = balances.get(key, 0) - convert(
+            settlement.amount, settlement.currency or "KZT", "USD", rates
+        )
 
     netted: dict[tuple[int, int], float] = {}
 
@@ -505,23 +690,23 @@ def calculate_pairwise_balances(group_id: int, db: Session) -> dict[tuple[int, i
     result = {}
 
     for (from_user, to_user), amount in netted.items():
-        if amount < 0:
+        if amount < -0.004:
             result[(to_user, from_user)] = -amount
-        elif amount > 0:
+        elif amount > 0.004:
             result[(from_user, to_user)] = amount
 
     return result
 
 
-def calculate_simplified_balances(group_id: int, db: Session) -> dict[tuple[int, int], float]:
+def calculate_simplified_balances_usd(group_id: int, db: Session, rates: dict):
     """Fewest payments that settle everyone: biggest debtor pays biggest creditor."""
-    net = calculate_net_balances(group_id, db)
+    net = calculate_net_balances_usd(group_id, db, rates)
     debtors = sorted(
-        [[user_id, -amount] for user_id, amount in net.items() if amount < -0.005],
+        [[user_id, -amount] for user_id, amount in net.items() if amount < -0.004],
         key=lambda item: -item[1],
     )
     creditors = sorted(
-        [[user_id, amount] for user_id, amount in net.items() if amount > 0.005],
+        [[user_id, amount] for user_id, amount in net.items() if amount > 0.004],
         key=lambda item: -item[1],
     )
 
@@ -533,24 +718,24 @@ def calculate_simplified_balances(group_id: int, db: Session) -> dict[tuple[int,
         creditor = creditors[creditor_index]
         payment = min(debtor[1], creditor[1])
 
-        if payment > 0.005:
-            result[(debtor[0], creditor[0])] = round(payment, 2)
+        if payment > 0.004:
+            result[(debtor[0], creditor[0])] = payment
 
         debtor[1] -= payment
         creditor[1] -= payment
 
-        if debtor[1] <= 0.005:
+        if debtor[1] <= 0.004:
             debtor_index += 1
-        if creditor[1] <= 0.005:
+        if creditor[1] <= 0.004:
             creditor_index += 1
 
     return result
 
 
-def calculate_group_balances(group: Group, db: Session):
+def calculate_group_balances_usd(group: Group, db: Session, rates: dict):
     if group.simplify_debts:
-        return calculate_simplified_balances(group.id, db)
-    return calculate_pairwise_balances(group.id, db)
+        return calculate_simplified_balances_usd(group.id, db, rates)
+    return calculate_pairwise_balances_usd(group.id, db, rates)
 
 
 def claim_placeholder(db: Session, group: Group, placeholder: User, user: User):
@@ -585,7 +770,7 @@ def claim_placeholder(db: Session, group: Group, placeholder: User, user: User):
 
 
 # ---------------------------------------------------------------------------
-# Health
+# Health and currencies
 # ---------------------------------------------------------------------------
 
 
@@ -597,6 +782,20 @@ def home():
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/currencies")
+def list_currencies(db: Session = Depends(get_db)):
+    rates, updated = get_rates(db)
+    codes = [code for code in SUPPORTED_CURRENCIES if code in rates]
+
+    return {
+        "currencies": codes,
+        # Units of each currency per 1 USD; the app uses them for display only.
+        "rates": {code: rates[code] for code in codes},
+        "updated_at": iso(updated),
+        "source": "ExchangeRate-API (open.er-api.com)",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +820,13 @@ def register(request: RegisterRequest, db: Session = Depends(get_db)):
     if db.query(User).filter(func.lower(User.email) == email).first():
         return {"error": "An account with this email already exists"}
 
-    user = User(name=name, email=email, password_hash=hash_password(request.password))
+    rates, _ = get_rates(db)
+    user = User(
+        name=name,
+        email=email,
+        password_hash=hash_password(request.password),
+        currency=normalize_currency(request.currency, rates),
+    )
     db.add(user)
     db.commit()
     db.refresh(user)
@@ -651,15 +856,88 @@ def update_me(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    name = update.name.strip()
+    if update.name is not None:
+        name = update.name.strip()
 
-    if not name:
-        return {"error": "Your name cannot be empty"}
+        if not name:
+            return {"error": "Your name cannot be empty"}
 
-    user.name = name
+        user.name = name
+
+    if update.currency is not None:
+        rates, _ = get_rates(db)
+        code = update.currency.strip().upper()
+
+        if code not in rates:
+            return {"error": "Unknown currency"}
+
+        user.currency = code
+
     db.commit()
     db.refresh(user)
     return serialize_user(user)
+
+
+@app.post("/auth/password")
+def change_password(
+    request: PasswordChange,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not verify_password(request.current_password, user.password_hash):
+        return {"error": "Current password is wrong"}
+
+    if len(request.new_password) < 6:
+        return {"error": "Password must be at least 6 characters"}
+
+    user.password_hash = hash_password(request.new_password)
+    db.commit()
+    return {"message": "Password changed"}
+
+
+@app.delete("/auth/me")
+def delete_account(
+    request: AccountDelete,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete the account. Sign-in details are erased; to keep everyone else's
+    balances correct, the name stays in groups as a by-name member."""
+    if not verify_password(request.password, user.password_hash):
+        return {"error": "Current password is wrong"}
+
+    user.email = None
+    user.password_hash = None
+    db.query(ExpenseComment).filter(ExpenseComment.user_id == user.id).delete()
+
+    # Leave groups where this person has no expenses or payments at all.
+    for membership in db.query(GroupMember).filter(GroupMember.user_id == user.id).all():
+        group_id = membership.group_id
+        expense_ids = [e.id for e in db.query(Expense).filter(Expense.group_id == group_id).all()]
+        involved = (
+            db.query(Expense).filter(Expense.group_id == group_id, Expense.paid_by == user.id).first()
+            or (
+                expense_ids
+                and db.query(ExpenseParticipant)
+                .filter(
+                    ExpenseParticipant.expense_id.in_(expense_ids),
+                    ExpenseParticipant.user_id == user.id,
+                )
+                .first()
+            )
+            or db.query(Settlement)
+            .filter(
+                Settlement.group_id == group_id,
+                (Settlement.from_user == user.id) | (Settlement.to_user == user.id),
+            )
+            .first()
+        )
+
+        if not involved:
+            db.delete(membership)
+
+    db.commit()
+    return {"message": "Account deleted"}
 
 
 # ---------------------------------------------------------------------------
@@ -705,12 +983,14 @@ def create_group(
     db.commit()
     db.refresh(group)
 
-    return {**serialize_group(group), "member_count": 1, "my_balance": 0}
+    return {**serialize_group(group), "member_count": 1, "my_balance": 0, "currency": user.currency}
 
 
 @app.get("/groups")
 def get_groups(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Your groups, each with your balance in it (positive: you are owed)."""
+    """Your groups, each with your balance in your currency (positive: you are owed)."""
+    rates, _ = get_rates(db)
+    currency = user.currency or "KZT"
     groups = (
         db.query(Group)
         .join(GroupMember, GroupMember.group_id == Group.id)
@@ -722,12 +1002,14 @@ def get_groups(user: User = Depends(get_current_user), db: Session = Depends(get
     result = []
 
     for group in groups:
-        net = calculate_net_balances(group.id, db)
+        create_due_recurring_expenses(db, group.id)
+        net = calculate_net_balances_usd(group.id, db, rates)
         result.append(
             {
                 **serialize_group(group),
                 "member_count": len(net),
-                "my_balance": net.get(user.id, 0),
+                "my_balance": money(convert(net.get(user.id, 0), "USD", currency, rates)),
+                "currency": currency,
             }
         )
 
@@ -860,6 +1142,9 @@ def delete_group(group_id: int, user: User = Depends(get_current_user), db: Sess
         db.query(ExpenseParticipant).filter(
             ExpenseParticipant.expense_id.in_(expense_ids)
         ).delete(synchronize_session=False)
+        db.query(ExpenseComment).filter(
+            ExpenseComment.expense_id.in_(expense_ids)
+        ).delete(synchronize_session=False)
 
     db.query(Expense).filter(Expense.group_id == group_id).delete()
     db.query(GroupMember).filter(GroupMember.group_id == group_id).delete()
@@ -987,7 +1272,10 @@ def get_group_members(
     db: Session = Depends(get_db),
 ):
     group = get_group_for_member(db, group_id, user)
-    net = calculate_net_balances(group.id, db)
+    create_due_recurring_expenses(db, group.id)
+    rates, _ = get_rates(db)
+    currency = user.currency or "KZT"
+    net = calculate_net_balances_usd(group.id, db, rates)
     members = (
         db.query(User)
         .join(GroupMember, User.id == GroupMember.user_id)
@@ -1002,8 +1290,9 @@ def get_group_members(
             "name": member.name,
             "registered": bool(member.email),
             "is_me": member.id == user.id,
-            # Positive: the group owes them. Negative: they owe the group.
-            "net_balance": net.get(member.id, 0),
+            # In the viewer's currency. Positive: the group owes them.
+            "net_balance": money(convert(net.get(member.id, 0), "USD", currency, rates)),
+            "currency": currency,
         }
         for member in members
     ]
@@ -1040,6 +1329,7 @@ def get_group_expenses(
     db: Session = Depends(get_db),
 ):
     group = get_group_for_member(db, group_id, user)
+    create_due_recurring_expenses(db, group.id)
     expenses = (
         db.query(Expense)
         .filter(Expense.group_id == group.id)
@@ -1049,8 +1339,38 @@ def get_group_expenses(
         )
         .all()
     )
+    comment_counts = dict(
+        db.query(ExpenseComment.expense_id, func.count(ExpenseComment.id))
+        .filter(ExpenseComment.expense_id.in_([e.id for e in expenses] or [0]))
+        .group_by(ExpenseComment.expense_id)
+        .all()
+    )
 
-    return [serialize_expense(expense, db) for expense in expenses]
+    return [serialize_expense(expense, db, comment_counts) for expense in expenses]
+
+
+def apply_expense_fields(expense: Expense, fields: ExpenseFields, rates: dict, user: User, is_new: bool):
+    expense.description = fields.description.strip()
+    expense.amount = fields.amount
+    expense.paid_by = fields.paid_by
+    expense.currency = normalize_currency(fields.currency, rates, user.currency or "KZT")
+    expense.category = fields.category.strip() or "Other"
+    expense.notes = (fields.notes or "").strip() or None
+    expense.split_type = fields.split_type
+
+    if fields.expense_date is not None or is_new:
+        expense.expense_date = as_utc(fields.expense_date) or datetime.now(timezone.utc)
+
+    if fields.repeat == "none":
+        expense.repeat = "none"
+        expense.repeat_next = None
+    elif fields.repeat != expense.repeat or expense.repeat_next is None:
+        expense.repeat = fields.repeat
+        expense.repeat_next = next_occurrence(as_utc(expense.expense_date), fields.repeat)
+
+    if fields.receipt is not None:
+        validate_receipt(fields.receipt)
+        expense.receipt = fields.receipt or None
 
 
 @app.post("/expenses")
@@ -1060,25 +1380,16 @@ def create_expense(
     db: Session = Depends(get_db),
 ):
     group = get_group_for_member(db, expense.group_id, user)
-    description = expense.description.strip()
 
-    if not description:
+    if not expense.description.strip():
         return {"error": "Description cannot be empty"}
 
     splits = normalize_participants(expense.amount, expense.split_type, expense.participants)
     validate_expense_people(db, group.id, expense.paid_by, splits)
+    rates, _ = get_rates(db)
 
-    new_expense = Expense(
-        group_id=group.id,
-        paid_by=expense.paid_by,
-        amount=expense.amount,
-        description=description,
-        category=expense.category.strip() or "Other",
-        notes=(expense.notes or "").strip() or None,
-        expense_date=as_utc(expense.expense_date) or datetime.now(timezone.utc),
-        created_by=user.id,
-        split_type=expense.split_type,
-    )
+    new_expense = Expense(group_id=group.id, created_by=user.id, repeat="none")
+    apply_expense_fields(new_expense, expense, rates, user, is_new=True)
     db.add(new_expense)
     db.flush()
 
@@ -1094,10 +1405,17 @@ def create_expense(
     record_activity(
         db, group.id, "expense_added", user.name,
         f'{user.name} added expense "{new_expense.description}"',
-        {"expense_description": new_expense.description, "amount": new_expense.amount},
+        {
+            "expense_description": new_expense.description,
+            "amount": new_expense.amount,
+            "currency": new_expense.currency,
+        },
     )
     db.commit()
     db.refresh(new_expense)
+
+    # A recurring expense dated in the past may already have copies due.
+    create_due_recurring_expenses(db, group.id)
 
     return serialize_expense(new_expense, db)
 
@@ -1109,30 +1427,17 @@ def update_expense(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    expense = db.query(Expense).filter(Expense.id == expense_id).first()
+    expense = get_expense_for_member(db, expense_id, user)
 
-    if expense is None:
-        raise HTTPException(status_code=404, detail="Expense not found")
-
-    group = get_group_for_member(db, expense.group_id, user)
-    description = expense_update.description.strip()
-
-    if not description:
+    if not expense_update.description.strip():
         return {"error": "Description cannot be empty"}
 
     splits = normalize_participants(
         expense_update.amount, expense_update.split_type, expense_update.participants
     )
-    validate_expense_people(db, group.id, expense_update.paid_by, splits)
-
-    expense.description = description
-    expense.amount = expense_update.amount
-    expense.paid_by = expense_update.paid_by
-    expense.category = expense_update.category.strip() or "Other"
-    expense.notes = (expense_update.notes or "").strip() or None
-    if expense_update.expense_date is not None:
-        expense.expense_date = as_utc(expense_update.expense_date)
-    expense.split_type = expense_update.split_type
+    validate_expense_people(db, expense.group_id, expense_update.paid_by, splits)
+    rates, _ = get_rates(db)
+    apply_expense_fields(expense, expense_update, rates, user, is_new=False)
 
     db.query(ExpenseParticipant).filter(ExpenseParticipant.expense_id == expense.id).delete()
 
@@ -1146,12 +1451,17 @@ def update_expense(
         )
 
     record_activity(
-        db, group.id, "expense_updated", user.name,
+        db, expense.group_id, "expense_updated", user.name,
         f'{user.name} updated expense "{expense.description}"',
-        {"expense_description": expense.description, "amount": expense.amount},
+        {
+            "expense_description": expense.description,
+            "amount": expense.amount,
+            "currency": expense.currency,
+        },
     )
     db.commit()
     db.refresh(expense)
+    create_due_recurring_expenses(db, expense.group_id)
 
     return serialize_expense(expense, db)
 
@@ -1162,24 +1472,117 @@ def delete_expense(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    expense = db.query(Expense).filter(Expense.id == expense_id).first()
-
-    if expense is None:
-        raise HTTPException(status_code=404, detail="Expense not found")
-
-    group = get_group_for_member(db, expense.group_id, user)
-    description, amount = expense.description, expense.amount
+    expense = get_expense_for_member(db, expense_id, user)
+    group_id = expense.group_id
+    description, amount, currency = expense.description, expense.amount, expense.currency
 
     db.query(ExpenseParticipant).filter(ExpenseParticipant.expense_id == expense_id).delete()
+    db.query(ExpenseComment).filter(ExpenseComment.expense_id == expense_id).delete()
     db.delete(expense)
     record_activity(
-        db, group.id, "expense_deleted", user.name,
+        db, group_id, "expense_deleted", user.name,
         f'{user.name} deleted expense "{description}"',
-        {"expense_description": description, "amount": amount},
+        {"expense_description": description, "amount": amount, "currency": currency},
     )
     db.commit()
 
     return {"message": "Expense deleted"}
+
+
+@app.get("/expenses/{expense_id}/receipt")
+def get_expense_receipt(
+    expense_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    expense = get_expense_for_member(db, expense_id, user)
+
+    if not expense.receipt:
+        raise HTTPException(status_code=404, detail="No receipt")
+
+    return {"receipt": expense.receipt}
+
+
+@app.get("/expenses/{expense_id}/comments")
+def get_expense_comments(
+    expense_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    expense = get_expense_for_member(db, expense_id, user)
+    comments = (
+        db.query(ExpenseComment, User)
+        .outerjoin(User, User.id == ExpenseComment.user_id)
+        .filter(ExpenseComment.expense_id == expense.id)
+        .order_by(ExpenseComment.id)
+        .all()
+    )
+
+    return [
+        {
+            "id": comment.id,
+            "text": comment.text,
+            "user_id": comment.user_id,
+            "user_name": author.name if author else "?",
+            "is_mine": comment.user_id == user.id,
+            "created_at": iso(comment.created_at),
+        }
+        for comment, author in comments
+    ]
+
+
+@app.post("/expenses/{expense_id}/comments")
+def add_expense_comment(
+    expense_id: int,
+    request: CommentCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    expense = get_expense_for_member(db, expense_id, user)
+    body = request.text.strip()
+
+    if not body:
+        return {"error": "Comment cannot be empty"}
+
+    comment = ExpenseComment(
+        expense_id=expense.id,
+        user_id=user.id,
+        text=body[:MAX_COMMENT_CHARS],
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(comment)
+    record_activity(
+        db, expense.group_id, "comment_added", user.name,
+        f'{user.name} commented on "{expense.description}"',
+        {"expense_description": expense.description},
+    )
+    db.commit()
+    db.refresh(comment)
+
+    return {
+        "id": comment.id,
+        "text": comment.text,
+        "user_id": user.id,
+        "user_name": user.name,
+        "is_mine": True,
+        "created_at": iso(comment.created_at),
+    }
+
+
+@app.delete("/comments/{comment_id}")
+def delete_expense_comment(
+    comment_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    comment = db.query(ExpenseComment).filter(ExpenseComment.id == comment_id).first()
+
+    if comment is None or comment.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Comment not found")
+
+    db.delete(comment)
+    db.commit()
+    return {"message": "Comment deleted"}
 
 
 # ---------------------------------------------------------------------------
@@ -1193,7 +1596,11 @@ def get_group_balances(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Who owes whom, in the signed-in person's currency at today's rates."""
     group = get_group_for_member(db, group_id, user)
+    create_due_recurring_expenses(db, group.id)
+    rates, _ = get_rates(db)
+    currency = user.currency or "KZT"
     names = {
         member.id: member.name
         for member in db.query(User)
@@ -1204,8 +1611,10 @@ def get_group_balances(
 
     result = []
 
-    for (from_user_id, to_user_id), amount in calculate_group_balances(group, db).items():
-        if round(amount, 2) <= 0:
+    for (from_user_id, to_user_id), amount_usd in calculate_group_balances_usd(group, db, rates).items():
+        amount = money(convert(amount_usd, "USD", currency, rates))
+
+        if amount <= 0:
             continue
 
         result.append(
@@ -1214,7 +1623,8 @@ def get_group_balances(
                 "from_user_name": names.get(from_user_id) or get_user_name(db, from_user_id),
                 "to_user_id": to_user_id,
                 "to_user_name": names.get(to_user_id) or get_user_name(db, to_user_id),
-                "amount": round(amount, 2),
+                "amount": amount,
+                "currency": currency,
             }
         )
 
@@ -1228,18 +1638,27 @@ def create_settlement(
     db: Session = Depends(get_db),
 ):
     group = get_group_for_member(db, settlement.group_id, user)
+    rates, _ = get_rates(db)
+    currency = normalize_currency(settlement.currency, rates, user.currency or "KZT")
 
     if settlement.amount <= 0:
         raise HTTPException(status_code=400, detail="Settlement amount must be greater than 0")
 
-    outstanding = round(
-        calculate_group_balances(group, db).get((settlement.from_user, settlement.to_user), 0), 2
+    outstanding = money(
+        convert(
+            calculate_group_balances_usd(group, db, rates).get(
+                (settlement.from_user, settlement.to_user), 0
+            ),
+            "USD",
+            currency,
+            rates,
+        )
     )
 
     if outstanding <= 0:
         raise HTTPException(status_code=400, detail="No outstanding balance exists between these users")
 
-    if round(settlement.amount, 2) > outstanding:
+    if round(settlement.amount, 2) > outstanding + 0.01:
         raise HTTPException(
             status_code=400,
             detail="Settlement amount cannot be greater than the outstanding balance",
@@ -1250,6 +1669,7 @@ def create_settlement(
         from_user=settlement.from_user,
         to_user=settlement.to_user,
         amount=settlement.amount,
+        currency=currency,
     )
     db.add(new_settlement)
 
@@ -1257,8 +1677,13 @@ def create_settlement(
     to_user_name = get_user_name(db, settlement.to_user)
     record_activity(
         db, group.id, "settlement_created", from_user_name,
-        f"{from_user_name} settled {settlement.amount} with {to_user_name}",
-        {"amount": settlement.amount, "other_user_name": to_user_name, "recorded_by": user.name},
+        f"{from_user_name} settled {settlement.amount} {currency} with {to_user_name}",
+        {
+            "amount": settlement.amount,
+            "currency": currency,
+            "other_user_name": to_user_name,
+            "recorded_by": user.name,
+        },
     )
     db.commit()
     db.refresh(new_settlement)
@@ -1269,6 +1694,7 @@ def create_settlement(
         "from_user": new_settlement.from_user,
         "to_user": new_settlement.to_user,
         "amount": new_settlement.amount,
+        "currency": new_settlement.currency,
         "created_at": iso(new_settlement.created_at),
     }
 
@@ -1295,6 +1721,7 @@ def get_group_settlements(
             "to_user_id": settlement.to_user,
             "to_user_name": get_user_name(db, settlement.to_user),
             "amount": settlement.amount,
+            "currency": settlement.currency or "KZT",
             "created_at": iso(settlement.created_at),
         }
         for settlement in settlements

@@ -94,4 +94,5 @@ def serialize_user(user: User) -> dict:
         "name": user.name,
         "email": user.email,
         "registered": bool(user.email),
+        "currency": user.currency or "KZT",
     }

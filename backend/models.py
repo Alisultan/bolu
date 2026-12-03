@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
 from backend.database import Base
 
 class User(Base):
@@ -12,6 +12,8 @@ class User(Base):
     # name only ("placeholders") have neither until they join and claim the spot.
     email = Column(String, unique=True, index=True, nullable=True)
     password_hash = Column(String, nullable=True)
+    # The currency this person sees all balances in (ISO code, e.g. KZT, EUR).
+    currency = Column(String, nullable=False, default="KZT")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -44,6 +46,14 @@ class Expense(Base):
     split_type = Column(String, nullable=False, default="equal")
     category = Column(String, nullable=False, default="Other")
     notes = Column(String, nullable=True)
+    # The currency the expense was paid in; shares are in this currency too.
+    currency = Column(String, nullable=False, default="KZT")
+    # Recurring expenses: "none", "weekly" or "monthly". Only the latest copy in
+    # a series repeats; repeat_next is when its next copy is due.
+    repeat = Column(String, nullable=False, default="none")
+    repeat_next = Column(DateTime(timezone=True), nullable=True)
+    # Receipt photo as a compressed JPEG data URL (kept small by the app).
+    receipt = Column(Text, nullable=True)
     # The day the money was spent (chosen by the user); created_at is when it was entered.
     expense_date = Column(DateTime(timezone=True), nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
@@ -66,6 +76,17 @@ class Settlement(Base):
     from_user = Column(Integer, ForeignKey("users.id"))
     to_user = Column(Integer, ForeignKey("users.id"))
     amount = Column(Float, nullable=False)
+    currency = Column(String, nullable=False, default="KZT")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ExpenseComment(Base):
+    __tablename__ = "expense_comments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    expense_id = Column(Integer, ForeignKey("expenses.id"), index=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    text = Column(String, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
