@@ -5,7 +5,7 @@
 # generated native web folders. Real project files never contain " <digit>".
 cd "$(dirname "$0")/.." || exit 1
 
-for dir in out android/app/src/main/assets/public android/app/src/main/res/xml \
+for dir in out .next android/app/src/main/assets/public android/app/src/main/res/xml \
   android/capacitor-cordova-android-plugins ios/App/App/public; do
   [ -d "$dir" ] && find "$dir" -depth -name '* [0-9]*' -exec rm -rf {} +
 done

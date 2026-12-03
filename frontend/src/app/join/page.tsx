@@ -3,19 +3,23 @@
 import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { LogIn, Wallet } from 'lucide-react';
+import { Check, LogIn, UserPlus, Wallet } from 'lucide-react';
 
 import { Avatar } from '../components/ui';
 import { FeedbackMessage, useFeedback } from '../components/useFeedback';
 import { LanguageSwitcher } from '../i18n/LanguageSwitcher';
 import { useLanguage } from '../i18n/LanguageProvider';
-import { apiUrl } from '../lib/api';
+import { api, apiError } from '../lib/api';
+import { translateError } from '../lib/errors';
 import { groupHref } from '../lib/routes';
 
 type InviteGroup = {
   id: number;
   name: string;
   invite_code: string;
+  already_member: boolean;
+  // People added to the group by name who haven't joined with an account yet.
+  placeholders: { id: number; name: string }[];
 };
 
 export default function JoinInvitePage() {
@@ -34,31 +38,32 @@ function JoinInvite() {
   const inviteCode = (searchParams.get('code') ?? '').trim().toUpperCase();
 
   const [group, setGroup] = useState<InviteGroup | null>(null);
-  const [userName, setUserName] = useState('');
+  // null: not chosen yet, 0: "I'm not on this list", otherwise a placeholder id.
+  const [claimId, setClaimId] = useState<number | null>(null);
   const [loadingInvite, setLoadingInvite] = useState(true);
   const [joiningGroup, setJoiningGroup] = useState(false);
-  const inviteFeedback = useFeedback();
+  const inviteFeedback = useFeedback(4000);
   const showInviteError = inviteFeedback.showError;
 
   useEffect(() => {
     const loadInvite = async () => {
       try {
-        const response = await fetch(apiUrl(`/groups/join/${inviteCode}`));
-        const data = await response.json();
+        const data = await api<InviteGroup>(`/groups/join/${encodeURIComponent(inviteCode)}`);
+        const error = apiError(data);
 
-        if (data.error || data.detail) {
-          const errorMessage = data.error || data.detail;
-
-          showInviteError(
-            errorMessage === 'Invalid invite code'
-              ? t('invalidInviteCode')
-              : errorMessage
-          );
+        if (error) {
+          showInviteError(translateError(error, t));
           setGroup(null);
           return;
         }
 
+        if (data.already_member) {
+          router.replace(groupHref(data.id));
+          return;
+        }
+
         setGroup(data);
+        setClaimId(data.placeholders.length === 0 ? 0 : null);
       } catch {
         showInviteError(t('apiRequestFailed'));
       } finally {
@@ -67,53 +72,29 @@ function JoinInvite() {
     };
 
     loadInvite();
-  }, [inviteCode, showInviteError, t]);
+  }, [inviteCode, router, showInviteError, t]);
 
   const joinGroup = async () => {
-    const cleanName = userName.trim();
-
-    if (!group) {
-      inviteFeedback.showError(t('invalidInviteCode'));
-      return;
-    }
-
-    if (cleanName.length === 0) {
-      inviteFeedback.showError(t('userNameCannotBeEmpty'));
-      return;
-    }
+    if (!group || claimId === null) return;
 
     setJoiningGroup(true);
 
     try {
-      const response = await fetch(apiUrl(`/groups/join/${inviteCode}`), {
+      const data = await api(`/groups/join/${encodeURIComponent(inviteCode)}`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          user_name: cleanName,
-        }),
+        body: { claim_user_id: claimId === 0 ? null : claimId },
       });
+      const error = apiError(data);
 
-      const data = await response.json();
-
-      if (data.error || data.detail) {
-        const errorMessage = data.error || data.detail;
-
-        inviteFeedback.showError(
-          errorMessage === 'Invalid invite code'
-            ? t('invalidInviteCode')
-            : errorMessage === 'User name cannot be empty'
-              ? t('userNameCannotBeEmpty')
-              : errorMessage
-        );
+      if (error) {
+        inviteFeedback.showError(translateError(error, t));
         return;
       }
 
       inviteFeedback.showSuccess(
         data.already_member ? t('youAreAlreadyMember') : t('joinedGroup')
       );
-      router.push(groupHref(data.group.id));
+      router.replace(groupHref(data.group.id));
     } catch {
       inviteFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -139,7 +120,7 @@ function JoinInvite() {
         <section className="card mt-auto mb-auto p-6">
           <p className="text-sm font-medium text-slate-500">{t('youAreInvited')}</p>
 
-          <div className="mt-3 mb-6 flex items-center gap-3">
+          <div className="mt-3 mb-5 flex items-center gap-3">
             {group ? (
               <>
                 <Avatar name={group.name} size="lg" />
@@ -152,35 +133,62 @@ function JoinInvite() {
             )}
           </div>
 
-          <div className="space-y-3">
-            <p className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-500">
-              {t('inviteCode')}
-              <span className="font-mono text-base font-semibold tracking-[0.2em] text-slate-900">
-                {inviteCode || '------'}
-              </span>
-            </p>
+          <p className="mb-4 flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-500">
+            {t('inviteCode')}
+            <span className="font-mono text-base font-semibold tracking-[0.2em] text-slate-900">
+              {inviteCode || '------'}
+            </span>
+          </p>
 
-            <input
-              className="field"
-              placeholder={t('yourName')}
-              value={userName}
-              onChange={(event) => setUserName(event.target.value)}
-              onKeyDown={(event) => event.key === 'Enter' && joinGroup()}
-              disabled={!group || loadingInvite || joiningGroup}
-            />
+          {group && group.placeholders.length > 0 && (
+            <div className="mb-4">
+              <p className="font-semibold">{t('areYouOneOfThese')}</p>
+              <p className="mb-3 text-sm text-slate-500">{t('claimDescription')}</p>
 
-            <button
-              onClick={joinGroup}
-              disabled={!group || loadingInvite || joiningGroup}
-              className="btn btn-primary w-full"
-            >
-              <LogIn size={18} />
-              {joiningGroup || loadingInvite ? t('joining') : t('join')}
-            </button>
+              <div className="space-y-2">
+                {[...group.placeholders, { id: 0, name: '' }].map((person) => {
+                  const selected = claimId === person.id;
 
-            <div className="empty:hidden">
-              <FeedbackMessage feedback={inviteFeedback.feedback} />
+                  return (
+                    <button
+                      key={person.id}
+                      onClick={() => setClaimId(person.id)}
+                      aria-pressed={selected}
+                      className={`flex w-full items-center gap-3 rounded-2xl p-3 text-left ring-1 transition ring-inset ${
+                        selected
+                          ? 'bg-emerald-50 ring-emerald-500'
+                          : 'bg-white ring-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {person.id === 0 ? (
+                        <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-slate-500">
+                          <UserPlus size={18} />
+                        </span>
+                      ) : (
+                        <Avatar name={person.name} />
+                      )}
+                      <span className="flex-1 font-medium">
+                        {person.id === 0 ? t('notOnList') : person.name}
+                      </span>
+                      {selected && <Check size={18} className="text-emerald-600" />}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+          )}
+
+          <button
+            onClick={joinGroup}
+            disabled={!group || loadingInvite || joiningGroup || claimId === null}
+            className="btn btn-primary w-full"
+          >
+            <LogIn size={18} />
+            {joiningGroup || loadingInvite ? t('joining') : t('join')}
+          </button>
+
+          <div className="mt-3 empty:hidden">
+            <FeedbackMessage feedback={inviteFeedback.feedback} />
           </div>
         </section>
       </div>

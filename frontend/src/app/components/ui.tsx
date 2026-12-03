@@ -25,9 +25,10 @@ export function Avatar({
   size = 'md',
 }: {
   name: string;
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'xs' | 'sm' | 'md' | 'lg';
 }) {
   const sizes = {
+    xs: 'h-6 w-6 text-xs',
     sm: 'h-8 w-8 text-sm',
     md: 'h-10 w-10 text-base',
     lg: 'h-12 w-12 text-lg',

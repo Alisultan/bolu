@@ -1,41 +1,48 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Capacitor } from '@capacitor/core';
 import { Clipboard } from '@capacitor/clipboard';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import {
   ArrowLeftRight,
+  Check,
   CheckCircle2,
   Copy,
+  Download,
   Pencil,
   Plus,
   Receipt,
+  Search,
   Share2,
   Trash2,
   UserPlus,
 } from 'lucide-react';
 
-import { Avatar, Money, Sheet, formatMoney as formatMoneyValue } from '../components/ui';
+import { Avatar, Money, Sheet, formatMoney } from '../components/ui';
 import { FeedbackMessage, useFeedback } from '../components/useFeedback';
 import { useLanguage } from '../i18n/LanguageProvider';
 import type { Language, TranslationKey } from '../i18n/translations';
-import { apiUrl } from '../lib/api';
+import { api, apiError } from '../lib/api';
+import { translateError } from '../lib/errors';
 import { groupHref, inviteLink } from '../lib/routes';
 
 const isNative = Capacitor.isNativePlatform();
 
 // Copy text, using the native clipboard inside the phone apps.
 const copyText = (text: string) =>
-  isNative
-    ? Clipboard.write({ string: text })
-    : navigator.clipboard.writeText(text);
+  isNative ? Clipboard.write({ string: text }) : navigator.clipboard.writeText(text);
 
-type User = {
+type Member = {
   id: number;
   name: string;
+  registered: boolean;
+  is_me: boolean;
+  // Positive: the group owes them. Negative: they owe the group.
+  net_balance: number;
 };
 
 type Group = {
@@ -43,6 +50,7 @@ type Group = {
   name: string;
   created_by: number;
   categories_enabled: boolean;
+  simplify_debts: boolean;
   invite_code: string;
 };
 
@@ -61,6 +69,8 @@ type Expense = {
   amount: number;
   description: string;
   category: string;
+  notes: string;
+  expense_date: string;
   split_type: SplitType;
   participants: ExpenseParticipant[];
 };
@@ -80,6 +90,7 @@ type Settlement = {
   to_user_id: number;
   to_user_name: string;
   amount: number;
+  created_at?: string;
 };
 
 type ActivityMetadata = {
@@ -87,6 +98,7 @@ type ActivityMetadata = {
   amount?: number;
   other_user_name?: string;
   member_name?: string;
+  claimed_name?: string;
   group_name?: string;
   categories_enabled?: boolean;
 };
@@ -118,6 +130,19 @@ type Props = {
   section: GroupSection;
 };
 
+// The fields of the add-expense and edit-expense forms.
+type ExpenseDraft = {
+  description: string;
+  amount: string;
+  paidBy: string;
+  category: string;
+  splitType: SplitType;
+  splitValues: Record<number, string>;
+  participantIds: number[];
+  date: string;
+  notes: string;
+};
+
 const expenseCategories = [
   { value: 'Food', labelKey: 'food' },
   { value: 'Transport', labelKey: 'transport' },
@@ -127,6 +152,41 @@ const expenseCategories = [
   { value: 'Other', labelKey: 'other' },
 ] satisfies { value: string; labelKey: TranslationKey }[];
 
+const localeByLanguage: Record<Language, string> = {
+  en: 'en-US',
+  ru: 'ru-RU',
+  kz: 'kk-KZ',
+};
+
+const todayInputValue = () => {
+  const now = new Date();
+  const offset = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offset).toISOString().slice(0, 10);
+};
+
+const toInputDate = (iso: string) => {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return todayInputValue();
+  const offset = date.getTimezoneOffset() * 60000;
+  return new Date(date.getTime() - offset).toISOString().slice(0, 10);
+};
+
+// Midday local time, so the date doesn't move when shown in another time zone.
+const fromInputDate = (value: string) =>
+  value ? new Date(`${value}T12:00:00`).toISOString() : undefined;
+
+const emptyDraft = (memberIds: number[], myId?: number): ExpenseDraft => ({
+  description: '',
+  amount: '',
+  paidBy: myId ? String(myId) : '',
+  category: 'Other',
+  splitType: 'equal',
+  splitValues: {},
+  participantIds: memberIds,
+  date: todayInputValue(),
+  notes: '',
+});
+
 export default function GroupWorkspace({ section }: Props) {
   const { t, language } = useLanguage();
   const searchParams = useSearchParams();
@@ -134,54 +194,42 @@ export default function GroupWorkspace({ section }: Props) {
   const groupId = searchParams.get('id') ?? '';
 
   const [group, setGroup] = useState<Group | null>(null);
-  const [members, setMembers] = useState<User[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [balances, setBalances] = useState<Balance[]>([]);
   const [settlements, setSettlements] = useState<Settlement[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
 
   const [memberName, setMemberName] = useState('');
-  const [description, setDescription] = useState('');
-  const [amount, setAmount] = useState('');
-  const [paidBy, setPaidBy] = useState('');
-  const [category, setCategory] = useState('Other');
-  const [splitType, setSplitType] = useState<SplitType>('equal');
-  const [splitValues, setSplitValues] = useState<Record<number, string>>({});
-  // Expense editing
+  const [draft, setDraft] = useState<ExpenseDraft>(emptyDraft([]));
   const [editingExpenseId, setEditingExpenseId] = useState<number | null>(null);
-  const [editDescription, setEditDescription] = useState('');
-  const [editAmount, setEditAmount] = useState('');
-  const [editPaidBy, setEditPaidBy] = useState('');
-  const [editCategory, setEditCategory] = useState('Other');
-  const [editSplitType, setEditSplitType] = useState<SplitType>('equal');
-  const [editSplitValues, setEditSplitValues] = useState<
-    Record<number, string>
-  >({});
+  const [editDraft, setEditDraft] = useState<ExpenseDraft>(emptyDraft([]));
+  const [search, setSearch] = useState('');
 
-  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(
-    null
-  );
-  const [settlementBalance, setSettlementBalance] = useState<Balance | null>(
-    null
-  );
-  const [settlementMode, setSettlementMode] =
-    useState<SettlementMode>('full');
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [settlementBalance, setSettlementBalance] = useState<Balance | null>(null);
+  const [settlementMode, setSettlementMode] = useState<SettlementMode>('full');
   const [partialSettlementAmount, setPartialSettlementAmount] = useState('');
+  const [groupNameDraft, setGroupNameDraft] = useState('');
   const [categoriesEnabled, setCategoriesEnabled] = useState(false);
+  const [simplifyDebts, setSimplifyDebts] = useState(true);
   const [addingMember, setAddingMember] = useState(false);
   const [addingExpense, setAddingExpense] = useState(false);
   const [savingExpense, setSavingExpense] = useState(false);
   const [confirmingAction, setConfirmingAction] = useState(false);
   const [recordingSettlement, setRecordingSettlement] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
-  const memberFeedback = useFeedback();
-  const expenseFormFeedback = useFeedback();
-  const expenseListFeedback = useFeedback();
-  const settlementFeedback = useFeedback();
-  const settingsFeedback = useFeedback();
+  const memberFeedback = useFeedback(4000);
+  const expenseFormFeedback = useFeedback(4000);
+  const expenseListFeedback = useFeedback(4000);
+  const settlementFeedback = useFeedback(4000);
+  const settingsFeedback = useFeedback(4000);
   const inviteFeedback = useFeedback();
-  const pageFeedback = useFeedback();
+  const pageFeedback = useFeedback(6000);
   const showPageError = pageFeedback.showError;
+
+  const me = members.find((member) => member.is_me);
+  const memberIds = members.map((member) => member.id);
 
   const splitTypeLabels: Record<SplitType, string> = {
     equal: t('equal'),
@@ -195,47 +243,23 @@ export default function GroupWorkspace({ section }: Props) {
         ?.labelKey || 'other'
     );
 
-  const formatMoney = formatMoneyValue;
-
-  const localeByLanguage: Record<Language, string> = {
-    en: 'en-US',
-    ru: 'ru-RU',
-    kz: 'kk-KZ',
-  };
-
   const formatActivityDate = (value: string) => {
     const date = new Date(value);
 
-    if (Number.isNaN(date.getTime())) {
-      return '';
-    }
+    if (Number.isNaN(date.getTime())) return '';
 
     const now = new Date();
-    const startOfToday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate()
-    );
-    const startOfActivityDay = new Date(
-      date.getFullYear(),
-      date.getMonth(),
-      date.getDate()
-    );
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfActivityDay = new Date(date.getFullYear(), date.getMonth(), date.getDate());
     const dayDifference =
-      (startOfToday.getTime() - startOfActivityDay.getTime()) /
-      (1000 * 60 * 60 * 24);
+      (startOfToday.getTime() - startOfActivityDay.getTime()) / (1000 * 60 * 60 * 24);
     const time = date.toLocaleTimeString(localeByLanguage[language], {
       hour: '2-digit',
       minute: '2-digit',
     });
 
-    if (dayDifference === 0) {
-      return `${t('today')}, ${time}`;
-    }
-
-    if (dayDifference === 1) {
-      return `${t('yesterday')}, ${time}`;
-    }
+    if (dayDifference === 0) return `${t('today')}, ${time}`;
+    if (dayDifference === 1) return `${t('yesterday')}, ${time}`;
 
     return date.toLocaleDateString(localeByLanguage[language], {
       day: 'numeric',
@@ -247,8 +271,7 @@ export default function GroupWorkspace({ section }: Props) {
   const formatActivityText = (activity: Activity) => {
     const metadata = activity.metadata || {};
     const memberName = metadata.member_name || activity.actor_name;
-    const expenseDescription =
-      metadata.expense_description || activity.description;
+    const expenseDescription = metadata.expense_description || activity.description;
     const amount = Number(metadata.amount || 0);
 
     switch (activity.action_type) {
@@ -281,119 +304,112 @@ export default function GroupWorkspace({ section }: Props) {
   };
 
   const totalSpent = expenses.reduce((sum, expense) => sum + expense.amount, 0);
-  const totalOutstanding = balances.reduce(
-    (sum, balance) => sum + balance.amount,
-    0
-  );
-  const totalSettled = settlements.reduce(
-    (sum, settlement) => sum + settlement.amount,
-    0
-  );
-  const recentExpenses = expenses.slice(-3).reverse();
+  const totalOutstanding = balances.reduce((sum, balance) => sum + balance.amount, 0);
+  const totalSettled = settlements.reduce((sum, settlement) => sum + settlement.amount, 0);
+  const recentExpenses = expenses.slice(0, 3);
   const recentSettlements = settlements.slice(0, 3);
+  const myBalance = me?.net_balance ?? 0;
 
-  const resetSplitValues = () => {
-    setSplitValues({});
+  const searchText = search.trim().toLowerCase();
+  const visibleExpenses = searchText
+    ? expenses.filter((expense) =>
+        [expense.description, expense.notes, getMemberName(expense.paid_by)]
+          .join(' ')
+          .toLowerCase()
+          .includes(searchText)
+      )
+    : expenses;
+
+  // ---------------------------------------------------------------------------
+  // Loading
+  // ---------------------------------------------------------------------------
+
+  const fetchMembers = useCallback(async () => {
+    const data = await api<Member[]>(`/groups/${groupId}/members`);
+    if (!apiError(data)) setMembers(data);
+    return data;
+  }, [groupId]);
+
+  const fetchExpenses = useCallback(async () => {
+    const data = await api<Expense[]>(`/groups/${groupId}/expenses`);
+    if (!apiError(data)) setExpenses(data);
+  }, [groupId]);
+
+  const fetchBalances = useCallback(async () => {
+    const data = await api<Balance[]>(`/groups/${groupId}/balances`);
+    if (!apiError(data)) setBalances(data);
+  }, [groupId]);
+
+  const fetchSettlements = useCallback(async () => {
+    const data = await api<Settlement[]>(`/groups/${groupId}/settlements`);
+    if (!apiError(data)) setSettlements(data);
+  }, [groupId]);
+
+  const fetchActivities = useCallback(async () => {
+    const data = await api<Activity[]>(`/groups/${groupId}/activities?limit=10`);
+    if (!apiError(data)) setActivities(data);
+  }, [groupId]);
+
+  // After a change: balances, people's totals and the activity feed move too.
+  const refreshTotals = () => {
+    fetchMembers();
+    fetchBalances();
+    fetchActivities();
   };
 
-  const resetEditSplitValues = () => {
-    setEditSplitValues({});
-  };
+  useEffect(() => {
+    const loadGroupPage = async () => {
+      try {
+        const groupData = await api<Group>(`/groups/${groupId}`);
+        const error = apiError(groupData);
 
-  const buildParticipantsPayload = (
-    currentSplitType: SplitType,
-    values: Record<number, string>
-  ) => {
-    if (currentSplitType === 'equal') {
-      return members.map((member) => member.id);
-    }
+        if (error) {
+          showPageError(error === 'Group not found' ? t('unableToLoadGroup') : translateError(error, t));
+          return;
+        }
 
-    return members.map((member) => ({
-      user_id: member.id,
-      ...(currentSplitType === 'exact'
-        ? { amount: Number(values[member.id] || 0) }
-        : { percentage: Number(values[member.id] || 0) }),
-    }));
-  };
+        setGroup(groupData);
+        setGroupNameDraft(groupData.name);
+        setCategoriesEnabled(Boolean(groupData.categories_enabled));
+        setSimplifyDebts(Boolean(groupData.simplify_debts));
 
-  const validateSplit = (
-    currentAmount: string,
-    currentSplitType: SplitType,
-    values: Record<number, string>,
-    showError: (message: string) => void
-  ) => {
-    if (currentSplitType === 'equal') return true;
+        const [membersData] = await Promise.all([
+          fetchMembers(),
+          fetchExpenses(),
+          fetchBalances(),
+          fetchSettlements(),
+          fetchActivities(),
+        ]);
 
-    const total = members.reduce(
-      (sum, member) => sum + Number(values[member.id] || 0),
-      0
-    );
+        if (!apiError(membersData)) {
+          const myId = membersData.find((member) => member.is_me)?.id;
+          setDraft(emptyDraft(membersData.map((member) => member.id), myId));
+        }
+      } catch {
+        showPageError(t('unableToLoadGroup'));
+      }
+    };
 
-    if (
-      currentSplitType === 'percentage' &&
-      Math.round(total * 100) / 100 !== 100
-    ) {
-      showError(t('percentagesMustAddTo100'));
-      return false;
-    }
+    if (groupId) loadGroupPage();
+  }, [
+    groupId,
+    showPageError,
+    t,
+    fetchMembers,
+    fetchExpenses,
+    fetchBalances,
+    fetchSettlements,
+    fetchActivities,
+  ]);
 
-    if (
-      currentSplitType === 'exact' &&
-      Math.round(total * 100) / 100 !==
-        Math.round(Number(currentAmount) * 100) / 100
-    ) {
-      showError(t('exactSplitMustMatchAmount'));
-      return false;
-    }
+  // ---------------------------------------------------------------------------
+  // Members
+  // ---------------------------------------------------------------------------
 
-    return true;
-  };
-
-  // Fetch members of current group
-  const fetchMembers = async () => {
-    const res = await fetch(apiUrl(`/groups/${groupId}/members`));
-    const data = await res.json();
-    setMembers(data);
-  };
-
-  // Fetch expenses and filter by current group
-  const fetchExpenses = async () => {
-    const res = await fetch(apiUrl('/expenses'));
-    const data = await res.json();
-
-    setExpenses(
-      data.filter((expense: Expense) => expense.group_id === Number(groupId))
-    );
-  };
-
-  // Fetch balances from backend
-  const fetchBalances = async () => {
-    const res = await fetch(apiUrl(`/groups/${groupId}/balances`));
-    const data = await res.json();
-    setBalances(data);
-  };
-
-  // Fetch settlement history for current group
-  const fetchSettlements = async () => {
-    const res = await fetch(
-      apiUrl(`/groups/${groupId}/settlements`)
-    );
-    const data = await res.json();
-    setSettlements(data);
-  };
-
-  // Fetch recent activity for current group
-  const fetchActivities = async () => {
-    const res = await fetch(apiUrl(`/groups/${groupId}/activities?limit=10`));
-    const data = await res.json();
-    setActivities(data);
-  };
-
-  // Add new member
   const addMember = async () => {
-    const cleanName = memberName.trim();
+    const value = memberName.trim();
 
-    if (cleanName.length === 0) {
+    if (value.length === 0) {
       memberFeedback.showError(t('memberNameCannotBeEmpty'));
       return;
     }
@@ -401,32 +417,27 @@ export default function GroupWorkspace({ section }: Props) {
     setAddingMember(true);
 
     try {
-      const userRes = await fetch(
-        apiUrl(`/users?name=${encodeURIComponent(cleanName)}`),
-        { method: 'POST' }
-      );
+      const data = await api(`/groups/${groupId}/members`, {
+        method: 'POST',
+        body: value.includes('@') ? { email: value } : { name: value },
+      });
+      const error = apiError(data);
 
-      const newUser = await userRes.json();
-
-      const memberRes = await fetch(
-        apiUrl(`/groups/${groupId}/members/${newUser.id}`),
-        { method: 'POST' }
-      );
-
-      const memberData = await memberRes.json();
-
-      if (memberData.error || memberData.detail) {
-        memberFeedback.showError(
-          memberData.error === 'This member is already in the group'
-            ? t('memberAlreadyExists')
-            : memberData.error || memberData.detail
-        );
+      if (error) {
+        memberFeedback.showError(translateError(error, t));
         return;
       }
 
       setMemberName('');
       memberFeedback.showSuccess(t('memberAdded'));
-      fetchMembers();
+      const updated = await fetchMembers();
+      // New people are included in the next expense by default.
+      if (!apiError(updated)) {
+        setDraft((current) => ({
+          ...current,
+          participantIds: [...new Set([...current.participantIds, data.id])],
+        }));
+      }
       fetchBalances();
       fetchActivities();
     } catch {
@@ -436,100 +447,120 @@ export default function GroupWorkspace({ section }: Props) {
     }
   };
 
-  // Delete member
   const deleteMember = async (userId: number) => {
     try {
-      const res = await fetch(
-        apiUrl(`/groups/${groupId}/members/${userId}`),
-        { method: 'DELETE' }
-      );
+      const data = await api(`/groups/${groupId}/members/${userId}`, { method: 'DELETE' });
+      const error = apiError(data);
 
-      const data = await res.json();
-
-      if (data.error || data.detail) {
-        memberFeedback.showError(data.error || data.detail);
+      if (error) {
+        memberFeedback.showError(translateError(error, t));
         return;
       }
 
       memberFeedback.showSuccess(t('memberRemoved'));
-      fetchMembers();
-      fetchExpenses();
-      fetchBalances();
-      fetchActivities();
+      setDraft((current) => ({
+        ...current,
+        participantIds: current.participantIds.filter((id) => id !== userId),
+      }));
+      refreshTotals();
     } catch {
       memberFeedback.showError(t('apiRequestFailed'));
     }
   };
 
-  // Add expense
-  const addExpense = async () => {
-    if (description.trim().length === 0) {
-      expenseFormFeedback.showError(t('descriptionCannotBeEmpty'));
-      return;
+  // ---------------------------------------------------------------------------
+  // Expenses
+  // ---------------------------------------------------------------------------
+
+  const validateDraft = (current: ExpenseDraft, showError: (message: string) => void) => {
+    if (current.description.trim().length === 0) {
+      showError(t('descriptionCannotBeEmpty'));
+      return false;
     }
 
-    if (!amount || Number(amount) <= 0) {
-      expenseFormFeedback.showError(t('amountMustBeGreaterThanZero'));
-      return;
+    if (!current.amount || Number(current.amount) <= 0) {
+      showError(t('amountMustBeGreaterThanZero'));
+      return false;
     }
 
-    if (!paidBy) {
-      expenseFormFeedback.showError(t('pleaseSelectWhoPaid'));
-      return;
+    if (!current.paidBy) {
+      showError(t('pleaseSelectWhoPaid'));
+      return false;
     }
 
     if (members.length === 0) {
-      expenseFormFeedback.showError(t('addMembersFirst'));
-      return;
+      showError(t('addMembersFirst'));
+      return false;
+    }
+
+    if (current.participantIds.length === 0) {
+      showError(t('chooseAtLeastOne'));
+      return false;
+    }
+
+    if (current.splitType === 'equal') return true;
+
+    const total = current.participantIds.reduce(
+      (sum, id) => sum + Number(current.splitValues[id] || 0),
+      0
+    );
+
+    if (current.splitType === 'percentage' && Math.round(total * 100) / 100 !== 100) {
+      showError(t('percentagesMustAddTo100'));
+      return false;
     }
 
     if (
-      !validateSplit(
-        amount,
-        splitType,
-        splitValues,
-        expenseFormFeedback.showError
-      )
+      current.splitType === 'exact' &&
+      Math.round(total * 100) / 100 !== Math.round(Number(current.amount) * 100) / 100
     ) {
-      return;
+      showError(t('exactSplitMustMatchAmount'));
+      return false;
     }
+
+    return true;
+  };
+
+  const draftPayload = (current: ExpenseDraft) => ({
+    description: current.description.trim(),
+    amount: Number(current.amount),
+    paid_by: Number(current.paidBy),
+    category: current.category,
+    notes: current.notes.trim(),
+    expense_date: fromInputDate(current.date),
+    split_type: current.splitType,
+    participants:
+      current.splitType === 'equal'
+        ? current.participantIds
+        : current.participantIds.map((id) => ({
+            user_id: id,
+            ...(current.splitType === 'exact'
+              ? { amount: Number(current.splitValues[id] || 0) }
+              : { percentage: Number(current.splitValues[id] || 0) }),
+          })),
+  });
+
+  const addExpense = async () => {
+    if (!validateDraft(draft, expenseFormFeedback.showError)) return;
 
     setAddingExpense(true);
 
     try {
-      const response = await fetch(apiUrl('/expenses'), {
+      const newExpense = await api<Expense>('/expenses', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          group_id: Number(groupId),
-          paid_by: Number(paidBy),
-          amount: Number(amount),
-          description,
-          category,
-          split_type: splitType,
-          participants: buildParticipantsPayload(splitType, splitValues),
-        }),
+        body: { group_id: Number(groupId), ...draftPayload(draft) },
       });
+      const error = apiError(newExpense);
 
-      const newExpense = await response.json();
-
-      if (newExpense.detail || newExpense.error) {
-        expenseFormFeedback.showError(newExpense.detail || newExpense.error);
+      if (error) {
+        expenseFormFeedback.showError(translateError(error, t));
         return;
       }
 
-      setExpenses([...expenses, newExpense]);
-      setDescription('');
-      setAmount('');
-      setPaidBy('');
-      setCategory('Other');
-      setSplitType('equal');
-      resetSplitValues();
+      setDraft(emptyDraft(memberIds, me?.id));
       expenseFormFeedback.showSuccess(t('expenseSaved'));
-      fetchBalances();
-      fetchActivities();
+      fetchExpenses();
+      refreshTotals();
     } catch {
       expenseFormFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -537,17 +568,12 @@ export default function GroupWorkspace({ section }: Props) {
     }
   };
 
-  // Delete expense
   const deleteExpense = async (expenseId: number) => {
     try {
-      await fetch(apiUrl(`/expenses/${expenseId}`), {
-        method: 'DELETE',
-      });
-
+      await api(`/expenses/${expenseId}`, { method: 'DELETE' });
       setExpenses(expenses.filter((expense) => expense.id !== expenseId));
       expenseListFeedback.showSuccess(t('expenseDeleted'));
-      fetchBalances();
-      fetchActivities();
+      refreshTotals();
     } catch {
       expenseListFeedback.showError(t('apiRequestFailed'));
     }
@@ -555,13 +581,14 @@ export default function GroupWorkspace({ section }: Props) {
 
   const startEditingExpense = (expense: Expense) => {
     setEditingExpenseId(expense.id);
-    setEditDescription(expense.description);
-    setEditAmount(expense.amount.toString());
-    setEditPaidBy(expense.paid_by.toString());
-    setEditCategory(expense.category || 'Other');
-    setEditSplitType(expense.split_type || 'equal');
-    setEditSplitValues(
-      expense.participants.reduce<Record<number, string>>(
+    setEditDraft({
+      description: expense.description,
+      amount: expense.amount.toString(),
+      paidBy: expense.paid_by.toString(),
+      category: expense.category || 'Other',
+      splitType: expense.split_type || 'equal',
+      participantIds: expense.participants.map((participant) => participant.user_id),
+      splitValues: expense.participants.reduce<Record<number, string>>(
         (values, participant) => {
           values[participant.user_id] =
             expense.split_type === 'percentage'
@@ -570,84 +597,38 @@ export default function GroupWorkspace({ section }: Props) {
           return values;
         },
         {}
-      )
-    );
+      ),
+      date: toInputDate(expense.expense_date),
+      notes: expense.notes || '',
+    });
   };
 
   const cancelExpenseEdit = () => {
     setEditingExpenseId(null);
-    resetEditSplitValues();
   };
 
   const saveExpenseEdit = async () => {
     if (editingExpenseId === null) return;
-
-    if (editDescription.trim().length === 0) {
-      expenseListFeedback.showError(t('descriptionCannotBeEmpty'));
-      return;
-    }
-
-    if (!editAmount || Number(editAmount) <= 0) {
-      expenseListFeedback.showError(t('amountMustBeGreaterThanZero'));
-      return;
-    }
-
-    if (!editPaidBy) {
-      expenseListFeedback.showError(t('pleaseSelectWhoPaid'));
-      return;
-    }
-
-    if (
-      !validateSplit(
-        editAmount,
-        editSplitType,
-        editSplitValues,
-        expenseListFeedback.showError
-      )
-    ) {
-      return;
-    }
+    if (!validateDraft(editDraft, expenseListFeedback.showError)) return;
 
     setSavingExpense(true);
 
     try {
-      const response = await fetch(
-        apiUrl(`/expenses/${editingExpenseId}`),
-        {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            description: editDescription,
-            amount: Number(editAmount),
-            paid_by: Number(editPaidBy),
-            category: editCategory,
-            split_type: editSplitType,
-            participants: buildParticipantsPayload(
-              editSplitType,
-              editSplitValues
-            ),
-          }),
-        }
-      );
+      const updatedExpense = await api<Expense>(`/expenses/${editingExpenseId}`, {
+        method: 'PUT',
+        body: draftPayload(editDraft),
+      });
+      const error = apiError(updatedExpense);
 
-      const updatedExpense = await response.json();
-
-      if (updatedExpense.detail || updatedExpense.error) {
-        expenseListFeedback.showError(
-          updatedExpense.detail || updatedExpense.error
-        );
+      if (error) {
+        expenseListFeedback.showError(translateError(error, t));
         return;
       }
 
       setEditingExpenseId(null);
-      resetEditSplitValues();
       expenseListFeedback.showSuccess(t('expenseUpdated'));
-
       fetchExpenses();
-      fetchBalances();
-      fetchActivities();
+      refreshTotals();
     } catch {
       expenseListFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -655,13 +636,65 @@ export default function GroupWorkspace({ section }: Props) {
     }
   };
 
-  // Delete group and return home
+  const exportCsv = async () => {
+    const quote = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
+    const header = [
+      t('date'),
+      t('descriptionPlaceholder').split(',')[0],
+      t('category'),
+      t('paidBy'),
+      t('amount'),
+      t('splitType'),
+      ...members.map((member) => member.name),
+      t('notes'),
+    ];
+    const rows = [...expenses].reverse().map((expense) => [
+      toInputDate(expense.expense_date),
+      expense.description,
+      getCategoryLabel(expense.category),
+      getMemberName(expense.paid_by),
+      expense.amount,
+      splitTypeLabels[expense.split_type],
+      ...members.map(
+        (member) =>
+          expense.participants.find((participant) => participant.user_id === member.id)
+            ?.share_amount ?? 0
+      ),
+      expense.notes || '',
+    ]);
+    const csv = '﻿' + [header, ...rows].map((row) => row.map(quote).join(',')).join('\n');
+    const fileName = `${(group?.name || 'bolu').replace(/[^\p{L}\p{N}]+/gu, '-')}-expenses.csv`;
+
+    try {
+      if (isNative) {
+        const file = await Filesystem.writeFile({
+          path: fileName,
+          data: csv,
+          directory: Directory.Cache,
+          encoding: Encoding.UTF8,
+        });
+        await Share.share({ title: fileName, files: [file.uri] }).catch(() => {});
+        return;
+      }
+
+      const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      settingsFeedback.showError(t('apiRequestFailed'));
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Group settings and invites
+  // ---------------------------------------------------------------------------
+
   const deleteGroup = async () => {
     try {
-      await fetch(apiUrl(`/groups/${groupId}`), {
-        method: 'DELETE',
-      });
-
+      await api(`/groups/${groupId}`, { method: 'DELETE' });
       router.push('/');
     } catch {
       settingsFeedback.showError(t('apiRequestFailed'));
@@ -669,32 +702,35 @@ export default function GroupWorkspace({ section }: Props) {
   };
 
   const saveGroupSettings = async () => {
+    if (groupNameDraft.trim().length === 0) {
+      settingsFeedback.showError(t('groupNameCannotBeEmpty'));
+      return;
+    }
+
     setSavingSettings(true);
 
     try {
-      const response = await fetch(
-        apiUrl(`/groups/${groupId}/settings`),
-        {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            categories_enabled: categoriesEnabled,
-          }),
-        }
-      );
+      const updatedGroup = await api<Group>(`/groups/${groupId}/settings`, {
+        method: 'PUT',
+        body: {
+          name: groupNameDraft.trim(),
+          categories_enabled: categoriesEnabled,
+          simplify_debts: simplifyDebts,
+        },
+      });
+      const error = apiError(updatedGroup);
 
-      const updatedGroup = await response.json();
-
-      if (updatedGroup.error || updatedGroup.detail) {
-        settingsFeedback.showError(updatedGroup.error || updatedGroup.detail);
+      if (error) {
+        settingsFeedback.showError(translateError(error, t));
         return;
       }
 
       setGroup(updatedGroup);
+      setGroupNameDraft(updatedGroup.name);
       setCategoriesEnabled(updatedGroup.categories_enabled);
+      setSimplifyDebts(updatedGroup.simplify_debts);
       settingsFeedback.showSuccess(t('settingsSaved'));
+      fetchBalances();
       fetchActivities();
     } catch {
       settingsFeedback.showError(t('apiRequestFailed'));
@@ -734,7 +770,10 @@ export default function GroupWorkspace({ section }: Props) {
     }
   };
 
-  // Settle debt
+  // ---------------------------------------------------------------------------
+  // Settling up
+  // ---------------------------------------------------------------------------
+
   const openSettlementModal = (balance: Balance) => {
     settlementFeedback.clearFeedback();
     setSettlementBalance(balance);
@@ -753,9 +792,7 @@ export default function GroupWorkspace({ section }: Props) {
     if (!settlementBalance) return;
 
     const settlementAmount =
-      settlementMode === 'full'
-        ? settlementBalance.amount
-        : Number(partialSettlementAmount);
+      settlementMode === 'full' ? settlementBalance.amount : Number(partialSettlementAmount);
 
     if (settlementAmount <= 0) {
       settlementFeedback.showError(t('amountMustBeGreaterThanZero'));
@@ -770,33 +807,26 @@ export default function GroupWorkspace({ section }: Props) {
     setRecordingSettlement(true);
 
     try {
-      const response = await fetch(apiUrl('/settlements'), {
+      const settlementData = await api('/settlements', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+        body: {
           group_id: Number(groupId),
           from_user: settlementBalance.from_user_id,
           to_user: settlementBalance.to_user_id,
           amount: settlementAmount,
-        }),
+        },
       });
+      const error = apiError(settlementData);
 
-      const settlementData = await response.json();
-
-      if (settlementData.detail || settlementData.error) {
-        settlementFeedback.showError(
-          settlementData.detail || settlementData.error
-        );
+      if (error) {
+        settlementFeedback.showError(translateError(error, t));
         return;
       }
 
       closeSettlementModal();
       settlementFeedback.showSuccess(t('settlementRecorded'));
-      fetchBalances();
       fetchSettlements();
-      fetchActivities();
+      refreshTotals();
     } catch {
       settlementFeedback.showError(t('apiRequestFailed'));
     } finally {
@@ -804,86 +834,24 @@ export default function GroupWorkspace({ section }: Props) {
     }
   };
 
-  // Run selected confirmation action
   const handleConfirm = async () => {
     if (!confirmAction) return;
 
     setConfirmingAction(true);
 
     try {
-      if (confirmAction.type === 'delete-member') {
-        await deleteMember(confirmAction.userId);
-      }
-
-      if (confirmAction.type === 'delete-expense') {
-        await deleteExpense(confirmAction.expenseId);
-      }
-
-      if (confirmAction.type === 'delete-group') {
-        await deleteGroup();
-      }
-
+      if (confirmAction.type === 'delete-member') await deleteMember(confirmAction.userId);
+      if (confirmAction.type === 'delete-expense') await deleteExpense(confirmAction.expenseId);
+      if (confirmAction.type === 'delete-group') await deleteGroup();
       setConfirmAction(null);
     } finally {
       setConfirmingAction(false);
     }
   };
 
-  // Load data when page opens
-  useEffect(() => {
-    const loadGroupPage = async () => {
-      try {
-        const [
-          groupRes,
-          membersRes,
-          expensesRes,
-          balancesRes,
-          settlementsRes,
-          activitiesRes,
-        ] =
-          await Promise.all([
-            fetch(apiUrl(`/groups/${groupId}`)),
-            fetch(apiUrl(`/groups/${groupId}/members`)),
-            fetch(apiUrl('/expenses')),
-            fetch(apiUrl(`/groups/${groupId}/balances`)),
-            fetch(apiUrl(`/groups/${groupId}/settlements`)),
-            fetch(apiUrl(`/groups/${groupId}/activities?limit=10`)),
-          ]);
-
-        const [
-          groupData,
-          membersData,
-          expensesData,
-          balancesData,
-          settlementsData,
-          activitiesData,
-        ] = await Promise.all([
-          groupRes.json(),
-          membersRes.json(),
-          expensesRes.json(),
-          balancesRes.json(),
-          settlementsRes.json(),
-          activitiesRes.json(),
-        ]);
-
-        setGroup(groupData);
-        setCategoriesEnabled(Boolean(groupData.categories_enabled));
-        setMembers(membersData);
-        setExpenses(
-          expensesData.filter(
-            (expense: Expense) => expense.group_id === Number(groupId)
-          )
-        );
-        setBalances(balancesData);
-        setSettlements(settlementsData);
-        setActivities(activitiesData);
-      } catch {
-        showPageError(t('unableToLoadGroup'));
-      }
-    };
-
-    loadGroupPage();
-  }, [groupId, showPageError, t]);
+  // ---------------------------------------------------------------------------
+  // Derived numbers for analytics
+  // ---------------------------------------------------------------------------
 
   const paidByMember = members
     .map((member) => ({
@@ -904,6 +872,20 @@ export default function GroupWorkspace({ section }: Props) {
     }))
     .filter((row) => row.total > 0)
     .sort((a, b) => b.total - a.total);
+
+  const expenseFormFields = (
+    current: ExpenseDraft,
+    update: (next: ExpenseDraft) => void
+  ) => (
+    <ExpenseFields
+      draft={current}
+      onChange={update}
+      members={members}
+      categoriesEnabled={Boolean(group?.categories_enabled)}
+      splitTypeLabels={splitTypeLabels}
+      t={t}
+    />
+  );
 
   return (
     <>
@@ -936,24 +918,33 @@ export default function GroupWorkspace({ section }: Props) {
       {section === 'overview' && (
         <div className="space-y-5">
           <div className="overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-600 to-teal-700 p-6 text-white shadow-lg shadow-emerald-900/10">
-            <p className="text-sm font-medium text-emerald-100">{t('totalSpent')}</p>
-            <p className="mt-1 text-4xl font-bold tracking-tight">
-              <Money value={totalSpent} />
+            <p className="text-sm font-medium text-emerald-100">{t('yourBalance')}</p>
+            <p className="mt-1 text-3xl font-bold tracking-tight">
+              {Math.abs(myBalance) < 0.01 ? (
+                t('settledUp')
+              ) : (
+                <>
+                  <span className="mr-2 text-lg font-semibold text-emerald-100">
+                    {myBalance > 0 ? t('youAreOwed') : t('youOwe')}
+                  </span>
+                  <Money value={Math.abs(myBalance)} />
+                </>
+              )}
             </p>
 
-            <div className="mt-6 grid grid-cols-2 gap-3">
-              <div className="rounded-2xl bg-white/10 p-4">
-                <p className="text-xs font-medium text-emerald-100">{t('outstanding')}</p>
-                <p className="mt-1 text-lg font-semibold">
-                  <Money value={totalOutstanding} />
-                </p>
-              </div>
-              <div className="rounded-2xl bg-white/10 p-4">
-                <p className="text-xs font-medium text-emerald-100">{t('settled')}</p>
-                <p className="mt-1 text-lg font-semibold">
-                  <Money value={totalSettled} />
-                </p>
-              </div>
+            <div className="mt-6 grid grid-cols-3 gap-2">
+              {[
+                { label: t('totalSpent'), value: totalSpent },
+                { label: t('outstanding'), value: totalOutstanding },
+                { label: t('settled'), value: totalSettled },
+              ].map((item) => (
+                <div key={item.label} className="min-w-0 rounded-2xl bg-white/10 p-3">
+                  <p className="truncate text-xs font-medium text-emerald-100">{item.label}</p>
+                  <p className="mt-1 truncate text-sm font-semibold sm:text-base">
+                    <Money value={item.value} />
+                  </p>
+                </div>
+              ))}
             </div>
           </div>
 
@@ -980,11 +971,7 @@ export default function GroupWorkspace({ section }: Props) {
                 )}
 
                 {balances.slice(0, 3).map((balance, index) => (
-                  <BalanceRow
-                    key={index}
-                    balance={balance}
-                    owesLabel={t('owes')}
-                  />
+                  <BalanceRow key={index} balance={balance} owesLabel={t('owes')} />
                 ))}
               </div>
             </section>
@@ -993,15 +980,11 @@ export default function GroupWorkspace({ section }: Props) {
               <h2 className="card-title">{t('recentExpenses')}</h2>
 
               <div className="space-y-1">
-                {recentExpenses.length === 0 && (
-                  <p className="empty">{t('noExpensesYet')}</p>
-                )}
+                {recentExpenses.length === 0 && <p className="empty">{t('noExpensesYet')}</p>}
 
                 {recentExpenses.map((expense) => (
                   <div key={expense.id} className="flex items-center gap-3 py-2">
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-slate-100 text-slate-600">
-                      <Receipt size={18} />
-                    </span>
+                    <DateBadge iso={expense.expense_date} locale={localeByLanguage[language]} />
                     <div className="min-w-0 flex-1">
                       <p className="truncate font-medium">{expense.description}</p>
                       <p className="truncate text-sm text-slate-500">
@@ -1018,9 +1001,7 @@ export default function GroupWorkspace({ section }: Props) {
               <h2 className="card-title">{t('recentSettlements')}</h2>
 
               <div className="space-y-1">
-                {recentSettlements.length === 0 && (
-                  <p className="empty">{t('noSettlementsYet')}</p>
-                )}
+                {recentSettlements.length === 0 && <p className="empty">{t('noSettlementsYet')}</p>}
 
                 {recentSettlements.map((settlement) => (
                   <SettlementRow
@@ -1037,11 +1018,9 @@ export default function GroupWorkspace({ section }: Props) {
             <section className="card">
               <h2 className="card-title">{t('recentActivity')}</h2>
 
-              <div>
-                {activities.length === 0 && (
-                  <p className="empty">{t('noActivityYet')}</p>
-                )}
+              {activities.length === 0 && <p className="empty">{t('noActivityYet')}</p>}
 
+              {activities.length > 0 && (
                 <ol className="relative space-y-4 border-l border-slate-200 pl-5">
                   {activities.slice(0, 6).map((activity) => (
                     <li key={activity.id} className="relative">
@@ -1055,7 +1034,7 @@ export default function GroupWorkspace({ section }: Props) {
                     </li>
                   ))}
                 </ol>
-              </div>
+              )}
             </section>
           </div>
         </div>
@@ -1068,29 +1047,43 @@ export default function GroupWorkspace({ section }: Props) {
           </h2>
 
           <div className="mb-5 divide-y divide-slate-100">
-            {members.length === 0 && (
-              <p className="empty">{t('noMembersYet')}</p>
-            )}
+            {members.length === 0 && <p className="empty">{t('noMembersYet')}</p>}
 
             {members.map((member) => (
               <div key={member.id} className="flex items-center gap-3 py-3">
                 <Avatar name={member.name} />
-                <span className="min-w-0 flex-1 truncate font-medium">{member.name}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-medium">
+                    {member.name}
+                    {member.is_me && (
+                      <span className="ml-2 chip bg-emerald-50 text-emerald-700">{t('you')}</span>
+                    )}
+                    {!member.registered && <span className="ml-2 chip">{t('invited')}</span>}
+                  </p>
+                  <NetBalanceLine
+                    value={member.net_balance}
+                    getsBack={t('getsBack')}
+                    owes={t('owesInTotal')}
+                    settled={t('settledUp')}
+                  />
+                </div>
 
-                <button
-                  onClick={() =>
-                    setConfirmAction({
-                      type: 'delete-member',
-                      userId: member.id,
-                      message:
-                        `${t('removeMemberConfirmationPrefix')} ${member.name} ${t('removeMemberConfirmationSuffix')}`.trim(),
-                    })
-                  }
-                  aria-label={`${t('delete')} ${member.name}`}
-                  className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 transition hover:bg-red-50 hover:text-red-600"
-                >
-                  <Trash2 size={18} />
-                </button>
+                {!member.is_me && (
+                  <button
+                    onClick={() =>
+                      setConfirmAction({
+                        type: 'delete-member',
+                        userId: member.id,
+                        message:
+                          `${t('removeMemberConfirmationPrefix')} ${member.name} ${t('removeMemberConfirmationSuffix')}`.trim(),
+                      })
+                    }
+                    aria-label={`${t('delete')} ${member.name}`}
+                    className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 transition hover:bg-red-50 hover:text-red-600"
+                  >
+                    <Trash2 size={18} />
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -1098,17 +1091,14 @@ export default function GroupWorkspace({ section }: Props) {
           <div className="flex flex-col gap-3 sm:flex-row">
             <input
               className="field"
-              placeholder={t('memberName')}
+              placeholder={t('nameOrEmail')}
+              autoCapitalize="words"
               value={memberName}
               onChange={(e) => setMemberName(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && addMember()}
             />
 
-            <button
-              onClick={addMember}
-              disabled={addingMember}
-              className="btn btn-primary shrink-0"
-            >
+            <button onClick={addMember} disabled={addingMember} className="btn btn-primary shrink-0">
               <UserPlus size={18} />
               {addingMember ? t('adding') : t('add')}
             </button>
@@ -1126,87 +1116,9 @@ export default function GroupWorkspace({ section }: Props) {
             <h2 className="card-title">{t('addExpense')}</h2>
 
             <div className="space-y-3">
-              <input
-                className="field"
-                placeholder={t('descriptionPlaceholder')}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-              />
+              {expenseFormFields(draft, setDraft)}
 
-              <div className="relative">
-                <input
-                  className="field pr-10"
-                  placeholder={t('amount')}
-                  type="number"
-                  inputMode="decimal"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                />
-                <span className="pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 text-slate-400">
-                  ₸
-                </span>
-              </div>
-
-              <select
-                className="field"
-                value={paidBy}
-                onChange={(e) => setPaidBy(e.target.value)}
-              >
-                <option value="">{t('whoPaid')}</option>
-
-                {members.map((member) => (
-                  <option key={member.id} value={member.id}>
-                    {member.name}
-                  </option>
-                ))}
-              </select>
-
-              {group?.categories_enabled && (
-                <div>
-                  <label className="label">{t('category')}</label>
-                  <select
-                    className="field"
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value)}
-                  >
-                    {expenseCategories.map((expenseCategory) => (
-                      <option
-                        key={expenseCategory.value}
-                        value={expenseCategory.value}
-                      >
-                        {t(expenseCategory.labelKey)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div>
-                <label className="label">{t('splitType')}</label>
-                <SplitTypePicker
-                  value={splitType}
-                  labels={splitTypeLabels}
-                  onChange={(nextSplitType) => {
-                    setSplitType(nextSplitType);
-                    resetSplitValues();
-                  }}
-                />
-              </div>
-
-              {splitType !== 'equal' && (
-                <SplitValuesEditor
-                  members={members}
-                  splitType={splitType}
-                  values={splitValues}
-                  onChange={setSplitValues}
-                />
-              )}
-
-              <button
-                onClick={addExpense}
-                disabled={addingExpense}
-                className="btn btn-primary w-full"
-              >
+              <button onClick={addExpense} disabled={addingExpense} className="btn btn-primary w-full">
                 <Plus size={18} />
                 {addingExpense ? t('adding') : t('addExpense')}
               </button>
@@ -1222,90 +1134,44 @@ export default function GroupWorkspace({ section }: Props) {
               {t('expenses')} ({expenses.length})
             </h2>
 
+            {expenses.length > 3 && (
+              <div className="relative mb-4">
+                <Search
+                  size={18}
+                  className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2 text-slate-400"
+                />
+                <input
+                  className="field pl-11"
+                  type="search"
+                  placeholder={t('searchExpenses')}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+            )}
+
             <div className="mb-4 empty:hidden">
               <FeedbackMessage feedback={expenseListFeedback.feedback} />
             </div>
 
             <div className="space-y-3">
-              {expenses.length === 0 && (
-                <p className="empty">{t('noExpensesYet')}</p>
+              {expenses.length === 0 && <p className="empty">{t('noExpensesYet')}</p>}
+              {expenses.length > 0 && visibleExpenses.length === 0 && (
+                <p className="empty">{t('nothingFound')}</p>
               )}
 
-              {[...expenses].reverse().map((expense) => {
-                const payer = members.find((m) => m.id === expense.paid_by);
+              {visibleExpenses.map((expense) => {
                 const isEditing = editingExpenseId === expense.id;
+                const myShare =
+                  expense.participants.find((participant) => participant.user_id === me?.id)
+                    ?.share_amount ?? 0;
+                const iPaid = expense.paid_by === me?.id;
 
                 return (
-                  <div
-                    key={expense.id}
-                    className="rounded-2xl p-4 ring-1 ring-slate-200/80"
-                  >
+                  <div key={expense.id} className="rounded-2xl p-4 ring-1 ring-slate-200/80">
                     {isEditing ? (
                       <div className="space-y-3">
-                        <input
-                          className="field"
-                          placeholder={t('descriptionPlaceholder')}
-                          value={editDescription}
-                          onChange={(e) => setEditDescription(e.target.value)}
-                        />
-
-                        <input
-                          className="field"
-                          placeholder={t('amount')}
-                          type="number"
-                          inputMode="decimal"
-                          value={editAmount}
-                          onChange={(e) => setEditAmount(e.target.value)}
-                        />
-
-                        <select
-                          className="field"
-                          value={editPaidBy}
-                          onChange={(e) => setEditPaidBy(e.target.value)}
-                        >
-                          <option value="">{t('whoPaid')}</option>
-
-                          {members.map((member) => (
-                            <option key={member.id} value={member.id}>
-                              {member.name}
-                            </option>
-                          ))}
-                        </select>
-
-                        {group?.categories_enabled && (
-                          <select
-                            className="field"
-                            value={editCategory}
-                            onChange={(e) => setEditCategory(e.target.value)}
-                          >
-                            {expenseCategories.map((expenseCategory) => (
-                              <option
-                                key={expenseCategory.value}
-                                value={expenseCategory.value}
-                              >
-                                {t(expenseCategory.labelKey)}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-
-                        <SplitTypePicker
-                          value={editSplitType}
-                          labels={splitTypeLabels}
-                          onChange={(nextSplitType) => {
-                            setEditSplitType(nextSplitType);
-                            resetEditSplitValues();
-                          }}
-                        />
-
-                        {editSplitType !== 'equal' && (
-                          <SplitValuesEditor
-                            members={members}
-                            splitType={editSplitType}
-                            values={editSplitValues}
-                            onChange={setEditSplitValues}
-                          />
-                        )}
+                        {expenseFormFields(editDraft, setEditDraft)}
 
                         <div className="grid grid-cols-2 gap-3">
                           <button
@@ -1328,33 +1194,47 @@ export default function GroupWorkspace({ section }: Props) {
                     ) : (
                       <div>
                         <div className="flex items-start gap-3">
-                          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700">
-                            <Receipt size={20} />
-                          </span>
+                          <DateBadge iso={expense.expense_date} locale={localeByLanguage[language]} />
 
                           <div className="min-w-0 flex-1">
                             <h3 className="truncate font-semibold">{expense.description}</h3>
-                            <p className="text-sm text-slate-500">
-                              {t('paidBy')}{' '}
-                              <span className="font-medium text-slate-700">
-                                {payer ? payer.name : `User #${expense.paid_by}`}
-                              </span>
+                            <p className="truncate text-sm text-slate-500">
+                              {iPaid ? t('youPaid') : `${t('paidBy')} ${getMemberName(expense.paid_by)}`}{' '}
+                              <Money value={expense.amount} className="font-medium text-slate-700" />
                             </p>
                           </div>
 
-                          <Money value={expense.amount} className="text-lg font-bold" />
+                          <div className="shrink-0 text-right">
+                            {iPaid && expense.amount - myShare > 0.005 ? (
+                              <>
+                                <p className="text-xs text-emerald-700">{t('youLent')}</p>
+                                <Money value={expense.amount - myShare} className="font-bold text-emerald-700" />
+                              </>
+                            ) : !iPaid && myShare > 0 ? (
+                              <>
+                                <p className="text-xs text-red-600">{t('youBorrowed')}</p>
+                                <Money value={myShare} className="font-bold text-red-600" />
+                              </>
+                            ) : (
+                              <p className="text-xs text-slate-400">{t('notInvolved')}</p>
+                            )}
+                          </div>
                         </div>
 
                         <div className="mt-3 flex flex-wrap gap-1.5">
-                          <span className="chip">
-                            {splitTypeLabels[expense.split_type || 'equal']}
-                          </span>
+                          <span className="chip">{splitTypeLabels[expense.split_type || 'equal']}</span>
                           {group?.categories_enabled && (
                             <span className="chip">
                               {t('category')}: {getCategoryLabel(expense.category)}
                             </span>
                           )}
                         </div>
+
+                        {expense.notes && (
+                          <p className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                            {expense.notes}
+                          </p>
+                        )}
 
                         <div className="mt-3 rounded-xl bg-slate-50 p-3">
                           <p className="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">
@@ -1367,8 +1247,7 @@ export default function GroupWorkspace({ section }: Props) {
                                 className="flex items-center justify-between text-sm"
                               >
                                 <span className="truncate text-slate-600">
-                                  {participant.user_name ||
-                                    getMemberName(participant.user_id)}
+                                  {participant.user_name || getMemberName(participant.user_id)}
                                 </span>
                                 <Money
                                   value={participant.share_amount}
@@ -1454,9 +1333,7 @@ export default function GroupWorkspace({ section }: Props) {
             <h2 className="card-title">{t('settlementHistory')}</h2>
 
             <div className="space-y-1">
-              {settlements.length === 0 && (
-                <p className="empty">{t('noSettlementsYet')}</p>
-              )}
+              {settlements.length === 0 && <p className="empty">{t('noSettlementsYet')}</p>}
 
               {settlements.map((settlement) => (
                 <SettlementRow
@@ -1500,6 +1377,30 @@ export default function GroupWorkspace({ section }: Props) {
           </div>
 
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {members.some((member) => Math.abs(member.net_balance) >= 0.01) && (
+              <section className="card">
+                <h2 className="card-title">{t('perPersonBalances')}</h2>
+                <div className="space-y-3">
+                  {[...members]
+                    .sort((a, b) => b.net_balance - a.net_balance)
+                    .map((member) => (
+                      <div key={member.id} className="flex items-center gap-3">
+                        <Avatar name={member.name} size="sm" />
+                        <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                          {member.name}
+                        </span>
+                        <NetBalanceLine
+                          value={member.net_balance}
+                          getsBack={t('getsBack')}
+                          owes={t('owesInTotal')}
+                          settled={t('settledUp')}
+                        />
+                      </div>
+                    ))}
+                </div>
+              </section>
+            )}
+
             {paidByMember.length > 0 && (
               <section className="card">
                 <h2 className="card-title">{t('paidByMember')}</h2>
@@ -1543,22 +1444,29 @@ export default function GroupWorkspace({ section }: Props) {
             </div>
           </section>
 
-          <section className="card">
-            <h2 className="card-title mb-2">{t('expenseCategories')}</h2>
-            <p className="mb-5 text-sm leading-relaxed text-slate-500">
-              {t('expenseCategoriesDescription')}
-            </p>
-
-            <label className="mb-5 flex cursor-pointer items-center justify-between gap-4 rounded-2xl bg-slate-50 p-4">
-              <span className="font-medium">{t('enableCategories')}</span>
+          <section className="card space-y-4">
+            <div>
+              <label className="label">{t('groupName')}</label>
               <input
-                type="checkbox"
-                className="peer sr-only"
-                checked={categoriesEnabled}
-                onChange={(e) => setCategoriesEnabled(e.target.checked)}
+                className="field"
+                value={groupNameDraft}
+                onChange={(e) => setGroupNameDraft(e.target.value)}
               />
-              <span className="relative h-7 w-12 shrink-0 rounded-full bg-slate-300 transition peer-checked:bg-emerald-600 after:absolute after:top-1 after:left-1 after:h-5 after:w-5 after:rounded-full after:bg-white after:shadow after:transition peer-checked:after:translate-x-5" />
-            </label>
+            </div>
+
+            <Toggle
+              label={t('simplifyDebts')}
+              description={t('simplifyDebtsDescription')}
+              checked={simplifyDebts}
+              onChange={setSimplifyDebts}
+            />
+
+            <Toggle
+              label={t('enableCategories')}
+              description={t('expenseCategoriesDescription')}
+              checked={categoriesEnabled}
+              onChange={setCategoriesEnabled}
+            />
 
             <button
               onClick={saveGroupSettings}
@@ -1568,21 +1476,30 @@ export default function GroupWorkspace({ section }: Props) {
               {savingSettings ? t('saving') : t('saveSettings')}
             </button>
 
-            <div className="mt-4 empty:hidden">
+            <div className="empty:hidden">
               <FeedbackMessage feedback={settingsFeedback.feedback} />
             </div>
           </section>
 
-          <section className="card ring-red-100">
+          <section className="card">
+            <h2 className="card-title mb-2">{t('exportCsv')}</h2>
+            <button
+              onClick={exportCsv}
+              disabled={expenses.length === 0}
+              className="btn btn-secondary w-full sm:w-auto"
+            >
+              <Download size={18} />
+              {t('exportCsv')}
+            </button>
+          </section>
+
+          <section className="card">
             <h2 className="card-title mb-2">{t('groupSettings')}</h2>
             <p className="mb-5 text-sm text-slate-500">{t('manageGroupActions')}</p>
 
             <button
               onClick={() =>
-                setConfirmAction({
-                  type: 'delete-group',
-                  message: t('deleteGroupConfirmation'),
-                })
+                setConfirmAction({ type: 'delete-group', message: t('deleteGroupConfirmation') })
               }
               disabled={confirmingAction}
               className="btn btn-danger w-full sm:w-auto"
@@ -1611,11 +1528,7 @@ export default function GroupWorkspace({ section }: Props) {
             {t('cancel')}
           </button>
 
-          <button
-            onClick={handleConfirm}
-            disabled={confirmingAction}
-            className="btn btn-danger"
-          >
+          <button onClick={handleConfirm} disabled={confirmingAction} className="btn btn-danger">
             {confirmingAction ? t('deleting') : t('confirm')}
           </button>
         </div>
@@ -1634,8 +1547,7 @@ export default function GroupWorkspace({ section }: Props) {
               <Avatar name={settlementBalance.from_user_name} />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm text-slate-600">
-                  {settlementBalance.from_user_name} {t('owes')}{' '}
-                  {settlementBalance.to_user_name}
+                  {settlementBalance.from_user_name} {t('owes')} {settlementBalance.to_user_name}
                 </p>
                 <p className="text-2xl font-bold">
                   <Money value={settlementBalance.amount} />
@@ -1651,9 +1563,7 @@ export default function GroupWorkspace({ section }: Props) {
                   onClick={() => setSettlementMode(mode)}
                   aria-pressed={settlementMode === mode}
                   className={`h-10 rounded-xl text-sm font-semibold transition ${
-                    settlementMode === mode
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-500'
+                    settlementMode === mode ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'
                   }`}
                 >
                   {mode === 'full' ? t('fullAmount') : t('partialAmount')}
@@ -1690,11 +1600,7 @@ export default function GroupWorkspace({ section }: Props) {
                 {t('cancel')}
               </button>
 
-              <button
-                onClick={settleBalance}
-                disabled={recordingSettlement}
-                className="btn btn-primary"
-              >
+              <button onClick={settleBalance} disabled={recordingSettlement} className="btn btn-primary">
                 {recordingSettlement ? t('recording') : t('confirmSettlement')}
               </button>
             </div>
@@ -1702,6 +1608,241 @@ export default function GroupWorkspace({ section }: Props) {
         )}
       </Sheet>
     </>
+  );
+}
+
+// The add/edit expense form fields, shared by both forms.
+function ExpenseFields({
+  draft,
+  onChange,
+  members,
+  categoriesEnabled,
+  splitTypeLabels,
+  t,
+}: {
+  draft: ExpenseDraft;
+  onChange: (draft: ExpenseDraft) => void;
+  members: Member[];
+  categoriesEnabled: boolean;
+  splitTypeLabels: Record<SplitType, string>;
+  t: (key: TranslationKey) => string;
+}) {
+  const set = (changes: Partial<ExpenseDraft>) => onChange({ ...draft, ...changes });
+  const selected = new Set(draft.participantIds);
+  const allSelected = members.length > 0 && members.every((member) => selected.has(member.id));
+  const included = members.filter((member) => selected.has(member.id));
+  const perPerson =
+    draft.splitType === 'equal' && included.length > 0 && Number(draft.amount) > 0
+      ? Number(draft.amount) / included.length
+      : null;
+
+  const toggle = (id: number) =>
+    set({
+      participantIds: selected.has(id)
+        ? draft.participantIds.filter((current) => current !== id)
+        : [...draft.participantIds, id],
+    });
+
+  return (
+    <>
+      <input
+        className="field"
+        placeholder={t('descriptionPlaceholder')}
+        value={draft.description}
+        onChange={(e) => set({ description: e.target.value })}
+      />
+
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
+        <div className="relative">
+          <input
+            className="field pr-10"
+            placeholder={t('amount')}
+            type="number"
+            inputMode="decimal"
+            value={draft.amount}
+            onChange={(e) => set({ amount: e.target.value })}
+          />
+          <span className="pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 text-slate-400">
+            ₸
+          </span>
+        </div>
+        <input
+          className="field w-36 px-3"
+          type="date"
+          aria-label={t('date')}
+          value={draft.date}
+          onChange={(e) => set({ date: e.target.value })}
+        />
+      </div>
+
+      <select className="field" value={draft.paidBy} onChange={(e) => set({ paidBy: e.target.value })}>
+        <option value="">{t('whoPaid')}</option>
+        {members.map((member) => (
+          <option key={member.id} value={member.id}>
+            {member.is_me ? `${member.name} (${t('you')})` : member.name}
+          </option>
+        ))}
+      </select>
+
+      {categoriesEnabled && (
+        <div>
+          <label className="label">{t('category')}</label>
+          <select className="field" value={draft.category} onChange={(e) => set({ category: e.target.value })}>
+            {expenseCategories.map((expenseCategory) => (
+              <option key={expenseCategory.value} value={expenseCategory.value}>
+                {t(expenseCategory.labelKey)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <label className="label mb-0">{t('splitBetween')}</label>
+          <button
+            type="button"
+            onClick={() => set({ participantIds: allSelected ? [] : members.map((m) => m.id) })}
+            className="text-sm font-semibold text-emerald-700"
+          >
+            {t('everyone')}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {members.map((member) => {
+            const on = selected.has(member.id);
+
+            return (
+              <button
+                key={member.id}
+                type="button"
+                onClick={() => toggle(member.id)}
+                aria-pressed={on}
+                className={`inline-flex items-center gap-1.5 rounded-full py-1.5 pr-3 pl-1.5 text-sm font-medium ring-1 transition ring-inset ${
+                  on
+                    ? 'bg-emerald-50 text-emerald-800 ring-emerald-300'
+                    : 'bg-slate-50 text-slate-400 ring-slate-200'
+                }`}
+              >
+                {on ? (
+                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-600 text-white">
+                    <Check size={14} strokeWidth={3} />
+                  </span>
+                ) : (
+                  <Avatar name={member.name} size="xs" />
+                )}
+                {member.name}
+              </button>
+            );
+          })}
+        </div>
+        {perPerson !== null && (
+          <p className="mt-2 text-sm text-slate-500">
+            <Money value={perPerson} className="font-semibold text-slate-700" /> × {included.length}
+          </p>
+        )}
+      </div>
+
+      <div>
+        <label className="label">{t('splitType')}</label>
+        <SplitTypePicker
+          value={draft.splitType}
+          labels={splitTypeLabels}
+          onChange={(splitType) => set({ splitType, splitValues: {} })}
+        />
+      </div>
+
+      {draft.splitType !== 'equal' && included.length > 0 && (
+        <SplitValuesEditor
+          members={included}
+          splitType={draft.splitType}
+          values={draft.splitValues}
+          onChange={(splitValues) => set({ splitValues })}
+        />
+      )}
+
+      <textarea
+        className="field h-auto min-h-12 py-3"
+        rows={2}
+        placeholder={t('notes')}
+        value={draft.notes}
+        onChange={(e) => set({ notes: e.target.value })}
+      />
+    </>
+  );
+}
+
+function Toggle({
+  label,
+  description,
+  checked,
+  onChange,
+}: {
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex cursor-pointer items-start justify-between gap-4 rounded-2xl bg-slate-50 p-4">
+      <span>
+        <span className="block font-medium">{label}</span>
+        <span className="mt-1 block text-sm leading-relaxed text-slate-500">{description}</span>
+      </span>
+      <input
+        type="checkbox"
+        className="peer sr-only"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span className="relative mt-0.5 h-7 w-12 shrink-0 rounded-full bg-slate-300 transition peer-checked:bg-emerald-600 after:absolute after:top-1 after:left-1 after:h-5 after:w-5 after:rounded-full after:bg-white after:shadow after:transition peer-checked:after:translate-x-5" />
+    </label>
+  );
+}
+
+function DateBadge({ iso, locale }: { iso: string; locale: string }) {
+  const date = new Date(iso);
+  const valid = !Number.isNaN(date.getTime());
+
+  return (
+    <span className="flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-2xl bg-emerald-50 leading-none text-emerald-800">
+      {valid ? (
+        <>
+          <span className="text-[10px] font-semibold uppercase">
+            {date.toLocaleDateString(locale, { month: 'short' }).replace('.', '')}
+          </span>
+          <span className="mt-0.5 text-base font-bold">{date.getDate()}</span>
+        </>
+      ) : (
+        <Receipt size={18} />
+      )}
+    </span>
+  );
+}
+
+function NetBalanceLine({
+  value,
+  getsBack,
+  owes,
+  settled,
+}: {
+  value: number;
+  getsBack: string;
+  owes: string;
+  settled: string;
+}) {
+  if (Math.abs(value) < 0.01) {
+    return <span className="text-sm text-slate-400">{settled}</span>;
+  }
+
+  return value > 0 ? (
+    <span className="text-sm text-emerald-700">
+      {getsBack} <Money value={value} className="font-semibold" />
+    </span>
+  ) : (
+    <span className="text-sm text-red-600">
+      {owes} <Money value={-value} className="font-semibold" />
+    </span>
   );
 }
 
@@ -1719,8 +1860,7 @@ function BalanceRow({
       <Avatar name={balance.from_user_name} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm text-slate-600">
-          <span className="font-semibold text-slate-900">{balance.from_user_name}</span>{' '}
-          {owesLabel}{' '}
+          <span className="font-semibold text-slate-900">{balance.from_user_name}</span> {owesLabel}{' '}
           <span className="font-semibold text-slate-900">{balance.to_user_name}</span>
         </p>
         <Money value={balance.amount} className="text-lg font-bold text-red-600" />
@@ -1773,9 +1913,7 @@ function SplitTypePicker({
           onClick={() => onChange(option)}
           aria-pressed={value === option}
           className={`h-10 truncate rounded-xl px-2 text-sm font-semibold transition ${
-            value === option
-              ? 'bg-white text-slate-900 shadow-sm'
-              : 'text-slate-500 hover:text-slate-800'
+            value === option ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'
           }`}
         >
           {labels[option]}
@@ -1791,24 +1929,19 @@ function SplitValuesEditor({
   values,
   onChange,
 }: {
-  members: User[];
+  members: Member[];
   splitType: SplitType;
   values: Record<number, string>;
   onChange: (values: Record<number, string>) => void;
 }) {
-  const total = members.reduce(
-    (sum, member) => sum + Number(values[member.id] || 0),
-    0
-  );
+  const total = members.reduce((sum, member) => sum + Number(values[member.id] || 0), 0);
 
   return (
     <div className="space-y-2 rounded-2xl bg-slate-50 p-3">
       {members.map((member) => (
         <div key={member.id} className="flex items-center gap-3">
           <Avatar name={member.name} size="sm" />
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">
-            {member.name}
-          </span>
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">{member.name}</span>
           <div className="relative w-32">
             <input
               className="field h-10 rounded-xl bg-white pr-8 text-right"
@@ -1816,12 +1949,7 @@ function SplitValuesEditor({
               inputMode="decimal"
               placeholder="0"
               value={values[member.id] || ''}
-              onChange={(e) =>
-                onChange({
-                  ...values,
-                  [member.id]: e.target.value,
-                })
-              }
+              onChange={(e) => onChange({ ...values, [member.id]: e.target.value })}
             />
             <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-sm text-slate-400">
               {splitType === 'percentage' ? '%' : '₸'}
@@ -1830,7 +1958,7 @@ function SplitValuesEditor({
         </div>
       ))}
       <p className="pt-1 text-right text-xs font-medium text-slate-500 tabular-nums">
-        Σ {formatMoneyValue(total)} {splitType === 'percentage' ? '%' : '₸'}
+        Σ {formatMoney(total)} {splitType === 'percentage' ? '%' : '₸'}
       </p>
     </div>
   );
