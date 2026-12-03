@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight, LogIn, LogOut, Plus, Trash2, Wallet } from 'lucide-react';
+import { ChevronRight, LogIn, Plus, Trash2, UserRound, Wallet } from 'lucide-react';
 
 import { useAuth } from './components/AuthProvider';
 import { Avatar, Money, Sheet } from './components/ui';
@@ -24,7 +24,7 @@ type Group = {
 
 export default function Home() {
   const { t } = useLanguage();
-  const { user, signOut } = useAuth();
+  const { user } = useAuth();
   const router = useRouter();
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [groupName, setGroupName] = useState('');
@@ -32,7 +32,6 @@ export default function Home() {
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [deletingGroupId, setDeletingGroupId] = useState<number | null>(null);
   const [groupToDelete, setGroupToDelete] = useState<Group | null>(null);
-  const [confirmSignOut, setConfirmSignOut] = useState(false);
   const groupFormFeedback = useFeedback();
   const joinGroupFeedback = useFeedback();
   const groupListFeedback = useFeedback();
@@ -146,13 +145,13 @@ export default function Home() {
               <div className="rounded-full bg-white/90">
                 <LanguageSwitcher />
               </div>
-              <button
-                onClick={() => setConfirmSignOut(true)}
-                aria-label={t('signOut')}
+              <Link
+                href="/account"
+                aria-label={t('account')}
                 className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 transition hover:bg-white/25"
               >
-                <LogOut size={17} />
-              </button>
+                <UserRound size={18} />
+              </Link>
             </div>
           </div>
 
@@ -306,25 +305,6 @@ export default function Home() {
         </div>
       </Sheet>
 
-      <Sheet open={confirmSignOut} onClose={() => setConfirmSignOut(false)}>
-        <div className="mb-6 flex items-center gap-3">
-          <Avatar name={user?.name ?? '?'} size="lg" />
-          <div className="min-w-0">
-            <p className="truncate font-semibold">{user?.name}</p>
-            <p className="truncate text-sm text-slate-500">{user?.email}</p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <button onClick={() => setConfirmSignOut(false)} className="btn btn-secondary">
-            {t('cancel')}
-          </button>
-          <button onClick={signOut} className="btn btn-danger">
-            <LogOut size={18} />
-            {t('signOut')}
-          </button>
-        </div>
-      </Sheet>
     </div>
   );
 }

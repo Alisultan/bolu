@@ -21,6 +21,10 @@ const knownErrors: Record<string, TranslationKey> = {
   'Choose at least one participant': 'chooseAtLeastOne',
   'Settlement amount cannot be greater than the outstanding balance': 'partialAmountTooHigh',
   'Your session has expired. Please sign in again': 'sessionExpired',
+  'Current password is wrong': 'wrongCurrentPassword',
+  'Unknown currency': 'unknownCurrency',
+  'Comment cannot be empty': 'commentCannotBeEmpty',
+  'The receipt photo is too large or not an image': 'photoTooLarge',
 };
 
 export const translateError = (

@@ -2,6 +2,8 @@
 
 import { useEffect } from 'react';
 
+import { useCurrency } from './CurrencyProvider';
+
 const avatarColors = [
   'bg-emerald-100 text-emerald-700',
   'bg-sky-100 text-sky-700',
@@ -47,16 +49,22 @@ export function Avatar({
 export const formatMoney = (value: number) =>
   value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
+// An amount with its currency symbol. Without `currency`, the signed-in
+// person's own currency is used.
 export function Money({
   value,
+  currency,
   className = '',
 }: {
   value: number;
+  currency?: string;
   className?: string;
 }) {
+  const { format } = useCurrency();
+
   return (
-    <span className={`tabular-nums ${className}`}>
-      {formatMoney(value)}&nbsp;₸
+    <span className={`whitespace-nowrap tabular-nums ${className}`}>
+      {format(value, currency)}
     </span>
   );
 }

@@ -16,6 +16,7 @@ export type CurrentUser = {
   id: number;
   name: string;
   email: string;
+  currency: string;
 };
 
 type AuthContextValue = {
@@ -28,7 +29,7 @@ type AuthContextValue = {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 // Pages anyone can open without signing in.
-const publicPaths = ['/login'];
+const publicPaths = ['/login', '/privacy'];
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();

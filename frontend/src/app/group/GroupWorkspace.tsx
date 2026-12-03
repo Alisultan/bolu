@@ -9,19 +9,25 @@ import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import {
   ArrowLeftRight,
+  Camera,
   Check,
   CheckCircle2,
   Copy,
   Download,
+  MessageCircle,
   Pencil,
   Plus,
   Receipt,
+  Repeat,
   Search,
+  Send,
   Share2,
   Trash2,
   UserPlus,
+  X,
 } from 'lucide-react';
 
+import { useCurrency } from '../components/CurrencyProvider';
 import { Avatar, Money, Sheet, formatMoney } from '../components/ui';
 import { FeedbackMessage, useFeedback } from '../components/useFeedback';
 import { useLanguage } from '../i18n/LanguageProvider';
@@ -67,12 +73,26 @@ type Expense = {
   group_id: number;
   paid_by: number;
   amount: number;
+  currency: string;
   description: string;
   category: string;
   notes: string;
   expense_date: string;
+  repeat: RepeatOption;
+  has_receipt: boolean;
+  comment_count: number;
   split_type: SplitType;
   participants: ExpenseParticipant[];
+};
+
+type RepeatOption = 'none' | 'weekly' | 'monthly';
+
+type Comment = {
+  id: number;
+  text: string;
+  user_name: string;
+  is_mine: boolean;
+  created_at: string;
 };
 
 type Balance = {
@@ -81,6 +101,7 @@ type Balance = {
   to_user_id: number;
   to_user_name: string;
   amount: number;
+  currency: string;
 };
 
 type Settlement = {
@@ -90,12 +111,15 @@ type Settlement = {
   to_user_id: number;
   to_user_name: string;
   amount: number;
+  currency: string;
   created_at?: string;
 };
 
 type ActivityMetadata = {
   expense_description?: string;
   amount?: number;
+  currency?: string;
+  recurring?: boolean;
   other_user_name?: string;
   member_name?: string;
   claimed_name?: string;
@@ -141,6 +165,10 @@ type ExpenseDraft = {
   participantIds: number[];
   date: string;
   notes: string;
+  currency: string;
+  repeat: RepeatOption;
+  // A JPEG data URL; undefined keeps the saved photo, '' removes it.
+  receipt?: string;
 };
 
 const expenseCategories = [
@@ -175,7 +203,7 @@ const toInputDate = (iso: string) => {
 const fromInputDate = (value: string) =>
   value ? new Date(`${value}T12:00:00`).toISOString() : undefined;
 
-const emptyDraft = (memberIds: number[], myId?: number): ExpenseDraft => ({
+const emptyDraft = (memberIds: number[], myId?: number, currency = 'KZT'): ExpenseDraft => ({
   description: '',
   amount: '',
   paidBy: myId ? String(myId) : '',
@@ -185,13 +213,38 @@ const emptyDraft = (memberIds: number[], myId?: number): ExpenseDraft => ({
   participantIds: memberIds,
   date: todayInputValue(),
   notes: '',
+  currency,
+  repeat: 'none',
+  receipt: undefined,
 });
+
+// Shrink a photo to at most 1280px and JPEG quality 0.7 so it uploads fast.
+const compressImage = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('read failed'));
+    reader.onload = () => {
+      const image = new Image();
+      image.onerror = () => reject(new Error('not an image'));
+      image.onload = () => {
+        const scale = Math.min(1, 1280 / Math.max(image.width, image.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(image.width * scale);
+        canvas.height = Math.round(image.height * scale);
+        canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', 0.7));
+      };
+      image.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
 
 export default function GroupWorkspace({ section }: Props) {
   const { t, language } = useLanguage();
   const searchParams = useSearchParams();
   const router = useRouter();
   const groupId = searchParams.get('id') ?? '';
+  const { currency: myCurrency, convert, format } = useCurrency();
 
   const [group, setGroup] = useState<Group | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
@@ -205,6 +258,11 @@ export default function GroupWorkspace({ section }: Props) {
   const [editingExpenseId, setEditingExpenseId] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState<ExpenseDraft>(emptyDraft([]));
   const [search, setSearch] = useState('');
+  const [receiptView, setReceiptView] = useState<string | null>(null);
+  const [commentsFor, setCommentsFor] = useState<Expense | null>(null);
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [commentText, setCommentText] = useState('');
+  const [sendingComment, setSendingComment] = useState(false);
 
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [settlementBalance, setSettlementBalance] = useState<Balance | null>(null);
@@ -284,13 +342,17 @@ export default function GroupWorkspace({ section }: Props) {
       case 'member_joined':
         return `${activity.actor_name} ${t('activityMemberJoined')}`;
       case 'expense_added':
-        return `${activity.actor_name} ${t('activityExpenseAdded')} "${expenseDescription}"`;
+        return metadata.recurring
+          ? `${t('activityRepeated')} "${expenseDescription}"`
+          : `${activity.actor_name} ${t('activityExpenseAdded')} "${expenseDescription}"`;
+      case 'comment_added':
+        return `${activity.actor_name} ${t('activityCommented')} "${expenseDescription}"`;
       case 'expense_updated':
         return `${activity.actor_name} ${t('activityExpenseUpdated')} "${expenseDescription}"`;
       case 'expense_deleted':
         return `${activity.actor_name} ${t('activityExpenseDeleted')} "${expenseDescription}"`;
       case 'settlement_created':
-        return `${activity.actor_name} ${t('activitySettlementCreated')} ${formatMoney(amount)} ₸ ${t('activityWith')} ${metadata.other_user_name || ''}`;
+        return `${activity.actor_name} ${t('activitySettlementCreated')} ${format(amount, metadata.currency || 'KZT')} ${t('activityWith')} ${metadata.other_user_name || ''}`;
       case 'settings_updated':
         return t('activitySettingsUpdated');
       default:
@@ -303,9 +365,15 @@ export default function GroupWorkspace({ section }: Props) {
     return member ? member.name : `User #${userId}`;
   };
 
-  const totalSpent = expenses.reduce((sum, expense) => sum + expense.amount, 0);
+  const totalSpent = expenses.reduce(
+    (sum, expense) => sum + convert(expense.amount, expense.currency),
+    0
+  );
   const totalOutstanding = balances.reduce((sum, balance) => sum + balance.amount, 0);
-  const totalSettled = settlements.reduce((sum, settlement) => sum + settlement.amount, 0);
+  const totalSettled = settlements.reduce(
+    (sum, settlement) => sum + convert(settlement.amount, settlement.currency),
+    0
+  );
   const recentExpenses = expenses.slice(0, 3);
   const recentSettlements = settlements.slice(0, 3);
   const myBalance = me?.net_balance ?? 0;
@@ -383,7 +451,7 @@ export default function GroupWorkspace({ section }: Props) {
 
         if (!apiError(membersData)) {
           const myId = membersData.find((member) => member.is_me)?.id;
-          setDraft(emptyDraft(membersData.map((member) => member.id), myId));
+          setDraft(emptyDraft(membersData.map((member) => member.id), myId, myCurrency));
         }
       } catch {
         showPageError(t('unableToLoadGroup'));
@@ -400,6 +468,7 @@ export default function GroupWorkspace({ section }: Props) {
     fetchBalances,
     fetchSettlements,
     fetchActivities,
+    myCurrency,
   ]);
 
   // ---------------------------------------------------------------------------
@@ -527,6 +596,9 @@ export default function GroupWorkspace({ section }: Props) {
     paid_by: Number(current.paidBy),
     category: current.category,
     notes: current.notes.trim(),
+    currency: current.currency,
+    repeat: current.repeat,
+    ...(current.receipt !== undefined ? { receipt: current.receipt } : {}),
     expense_date: fromInputDate(current.date),
     split_type: current.splitType,
     participants:
@@ -541,7 +613,8 @@ export default function GroupWorkspace({ section }: Props) {
   });
 
   const addExpense = async () => {
-    if (!validateDraft(draft, expenseFormFeedback.showError)) return;
+    const current = draft;
+    if (!validateDraft(current, expenseFormFeedback.showError)) return;
 
     setAddingExpense(true);
 
@@ -557,7 +630,7 @@ export default function GroupWorkspace({ section }: Props) {
         return;
       }
 
-      setDraft(emptyDraft(memberIds, me?.id));
+      setDraft(emptyDraft(memberIds, me?.id, current.currency));
       expenseFormFeedback.showSuccess(t('expenseSaved'));
       fetchExpenses();
       refreshTotals();
@@ -600,6 +673,9 @@ export default function GroupWorkspace({ section }: Props) {
       ),
       date: toInputDate(expense.expense_date),
       notes: expense.notes || '',
+      currency: expense.currency || 'KZT',
+      repeat: expense.repeat || 'none',
+      receipt: undefined,
     });
   };
 
@@ -636,6 +712,70 @@ export default function GroupWorkspace({ section }: Props) {
     }
   };
 
+  const openReceipt = async (expense: Expense) => {
+    try {
+      const data = await api<{ receipt: string }>(`/expenses/${expense.id}/receipt`);
+      if (!apiError(data)) setReceiptView(data.receipt);
+    } catch {
+      expenseListFeedback.showError(t('apiRequestFailed'));
+    }
+  };
+
+  const openComments = async (expense: Expense) => {
+    setCommentsFor(expense);
+    setComments([]);
+    setCommentText('');
+
+    try {
+      const data = await api<Comment[]>(`/expenses/${expense.id}/comments`);
+      if (!apiError(data)) setComments(data);
+    } catch {
+      expenseListFeedback.showError(t('apiRequestFailed'));
+    }
+  };
+
+  const sendComment = async () => {
+    if (!commentsFor || commentText.trim().length === 0) return;
+
+    setSendingComment(true);
+
+    try {
+      const data = await api<Comment>(`/expenses/${commentsFor.id}/comments`, {
+        method: 'POST',
+        body: { text: commentText.trim() },
+      });
+
+      if (!apiError(data)) {
+        setComments([...comments, data]);
+        setCommentText('');
+        setExpenses((current) =>
+          current.map((expense) =>
+            expense.id === commentsFor.id
+              ? { ...expense, comment_count: expense.comment_count + 1 }
+              : expense
+          )
+        );
+        fetchActivities();
+      }
+    } catch {
+      expenseListFeedback.showError(t('apiRequestFailed'));
+    } finally {
+      setSendingComment(false);
+    }
+  };
+
+  const deleteComment = async (commentId: number) => {
+    await api(`/comments/${commentId}`, { method: 'DELETE' });
+    setComments(comments.filter((comment) => comment.id !== commentId));
+    setExpenses((current) =>
+      current.map((expense) =>
+        expense.id === commentsFor?.id
+          ? { ...expense, comment_count: Math.max(0, expense.comment_count - 1) }
+          : expense
+      )
+    );
+  };
+
   const exportCsv = async () => {
     const quote = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
     const header = [
@@ -644,6 +784,7 @@ export default function GroupWorkspace({ section }: Props) {
       t('category'),
       t('paidBy'),
       t('amount'),
+      t('currency'),
       t('splitType'),
       ...members.map((member) => member.name),
       t('notes'),
@@ -654,6 +795,7 @@ export default function GroupWorkspace({ section }: Props) {
       getCategoryLabel(expense.category),
       getMemberName(expense.paid_by),
       expense.amount,
+      expense.currency,
       splitTypeLabels[expense.split_type],
       ...members.map(
         (member) =>
@@ -814,6 +956,7 @@ export default function GroupWorkspace({ section }: Props) {
           from_user: settlementBalance.from_user_id,
           to_user: settlementBalance.to_user_id,
           amount: settlementAmount,
+          currency: myCurrency,
         },
       });
       const error = apiError(settlementData);
@@ -858,7 +1001,7 @@ export default function GroupWorkspace({ section }: Props) {
       name: member.name,
       total: expenses
         .filter((expense) => expense.paid_by === member.id)
-        .reduce((sum, expense) => sum + expense.amount, 0),
+        .reduce((sum, expense) => sum + convert(expense.amount, expense.currency), 0),
     }))
     .filter((row) => row.total > 0)
     .sort((a, b) => b.total - a.total);
@@ -868,7 +1011,7 @@ export default function GroupWorkspace({ section }: Props) {
       name: t(expenseCategory.labelKey),
       total: expenses
         .filter((expense) => (expense.category || 'Other') === expenseCategory.value)
-        .reduce((sum, expense) => sum + expense.amount, 0),
+        .reduce((sum, expense) => sum + convert(expense.amount, expense.currency), 0),
     }))
     .filter((row) => row.total > 0)
     .sort((a, b) => b.total - a.total);
@@ -884,6 +1027,7 @@ export default function GroupWorkspace({ section }: Props) {
       categoriesEnabled={Boolean(group?.categories_enabled)}
       splitTypeLabels={splitTypeLabels}
       t={t}
+      onPhotoError={(message) => expenseFormFeedback.showError(message)}
     />
   );
 
@@ -991,7 +1135,7 @@ export default function GroupWorkspace({ section }: Props) {
                         {t('paidBy')} {getMemberName(expense.paid_by)}
                       </p>
                     </div>
-                    <Money value={expense.amount} className="font-semibold" />
+                    <Money value={expense.amount} currency={expense.currency} className="font-semibold" />
                   </div>
                 ))}
               </div>
@@ -1009,6 +1153,7 @@ export default function GroupWorkspace({ section }: Props) {
                     from={settlement.from_user_name || getMemberName(settlement.from_user_id)}
                     to={settlement.to_user_name || getMemberName(settlement.to_user_id)}
                     amount={settlement.amount}
+                    currency={settlement.currency}
                     paidLabel={t('paid')}
                   />
                 ))}
@@ -1200,7 +1345,7 @@ export default function GroupWorkspace({ section }: Props) {
                             <h3 className="truncate font-semibold">{expense.description}</h3>
                             <p className="truncate text-sm text-slate-500">
                               {iPaid ? t('youPaid') : `${t('paidBy')} ${getMemberName(expense.paid_by)}`}{' '}
-                              <Money value={expense.amount} className="font-medium text-slate-700" />
+                              <Money value={expense.amount} currency={expense.currency} className="font-medium text-slate-700" />
                             </p>
                           </div>
 
@@ -1208,12 +1353,18 @@ export default function GroupWorkspace({ section }: Props) {
                             {iPaid && expense.amount - myShare > 0.005 ? (
                               <>
                                 <p className="text-xs text-emerald-700">{t('youLent')}</p>
-                                <Money value={expense.amount - myShare} className="font-bold text-emerald-700" />
+                                <Money
+                                  value={convert(expense.amount - myShare, expense.currency)}
+                                  className="font-bold text-emerald-700"
+                                />
                               </>
                             ) : !iPaid && myShare > 0 ? (
                               <>
                                 <p className="text-xs text-red-600">{t('youBorrowed')}</p>
-                                <Money value={myShare} className="font-bold text-red-600" />
+                                <Money
+                                  value={convert(myShare, expense.currency)}
+                                  className="font-bold text-red-600"
+                                />
                               </>
                             ) : (
                               <p className="text-xs text-slate-400">{t('notInvolved')}</p>
@@ -1223,6 +1374,17 @@ export default function GroupWorkspace({ section }: Props) {
 
                         <div className="mt-3 flex flex-wrap gap-1.5">
                           <span className="chip">{splitTypeLabels[expense.split_type || 'equal']}</span>
+                          {expense.currency !== myCurrency && (
+                            <span className="chip">
+                              {expense.currency} ≈ <Money value={convert(expense.amount, expense.currency)} className="ml-1" />
+                            </span>
+                          )}
+                          {expense.repeat !== 'none' && (
+                            <span className="chip gap-1 bg-sky-50 text-sky-700">
+                              <Repeat size={12} />
+                              {expense.repeat === 'weekly' ? t('repeatWeekly') : t('repeatMonthly')}
+                            </span>
+                          )}
                           {group?.categories_enabled && (
                             <span className="chip">
                               {t('category')}: {getCategoryLabel(expense.category)}
@@ -1251,6 +1413,7 @@ export default function GroupWorkspace({ section }: Props) {
                                 </span>
                                 <Money
                                   value={participant.share_amount}
+                                  currency={expense.currency}
                                   className="font-medium text-slate-900"
                                 />
                               </div>
@@ -1258,11 +1421,27 @@ export default function GroupWorkspace({ section }: Props) {
                           </div>
                         </div>
 
-                        <div className="mt-3 flex justify-end gap-2">
+                        <div className="mt-3 flex flex-wrap justify-end gap-1">
+                          {expense.has_receipt && (
+                            <button
+                              onClick={() => openReceipt(expense)}
+                              className="mr-auto inline-flex h-9 items-center gap-1 rounded-xl px-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100"
+                            >
+                              <Camera size={15} />
+                              {t('receipt')}
+                            </button>
+                          )}
+                          <button
+                            onClick={() => openComments(expense)}
+                            className="inline-flex h-9 items-center gap-1 rounded-xl px-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100"
+                          >
+                            <MessageCircle size={15} />
+                            {expense.comment_count > 0 ? expense.comment_count : t('comments')}
+                          </button>
                           <button
                             onClick={() => startEditingExpense(expense)}
                             disabled={confirmingAction}
-                            className="inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-slate-600 transition hover:bg-slate-100"
+                            className="inline-flex h-9 items-center gap-1 rounded-xl px-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100"
                           >
                             <Pencil size={15} />
                             {t('edit')}
@@ -1277,7 +1456,7 @@ export default function GroupWorkspace({ section }: Props) {
                               })
                             }
                             disabled={confirmingAction}
-                            className="inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-red-600 transition hover:bg-red-50"
+                            className="inline-flex h-9 items-center gap-1 rounded-xl px-2 text-sm font-medium text-red-600 transition hover:bg-red-50"
                           >
                             <Trash2 size={15} />
                             {t('delete')}
@@ -1341,6 +1520,7 @@ export default function GroupWorkspace({ section }: Props) {
                   from={settlement.from_user_name || getMemberName(settlement.from_user_id)}
                   to={settlement.to_user_name || getMemberName(settlement.to_user_id)}
                   amount={settlement.amount}
+                  currency={settlement.currency}
                   paidLabel={t('paid')}
                 />
               ))}
@@ -1534,6 +1714,74 @@ export default function GroupWorkspace({ section }: Props) {
         </div>
       </Sheet>
 
+      {/* Receipt photo */}
+      <Sheet open={receiptView !== null} onClose={() => setReceiptView(null)}>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-xl font-semibold">{t('receipt')}</h2>
+          <button
+            onClick={() => setReceiptView(null)}
+            aria-label={t('cancel')}
+            className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-100"
+          >
+            <X size={18} />
+          </button>
+        </div>
+        {receiptView && (
+          // eslint-disable-next-line @next/next/no-img-element -- data URL from the API
+          <img src={receiptView} alt={t('receipt')} className="w-full rounded-2xl" />
+        )}
+      </Sheet>
+
+      {/* Comments */}
+      <Sheet open={commentsFor !== null} onClose={() => setCommentsFor(null)}>
+        <h2 className="text-xl font-semibold">{t('comments')}</h2>
+        <p className="mb-4 truncate text-sm text-slate-500">{commentsFor?.description}</p>
+
+        <div className="mb-4 max-h-80 space-y-3 overflow-y-auto">
+          {comments.length === 0 && <p className="empty">{t('noComments')}</p>}
+
+          {comments.map((comment) => (
+            <div key={comment.id} className="flex items-start gap-2">
+              <Avatar name={comment.user_name} size="sm" />
+              <div className="min-w-0 flex-1 rounded-2xl bg-slate-50 px-3 py-2">
+                <p className="text-xs font-semibold text-slate-500">
+                  {comment.user_name} · {formatActivityDate(comment.created_at)}
+                </p>
+                <p className="text-sm whitespace-pre-wrap text-slate-800">{comment.text}</p>
+              </div>
+              {comment.is_mine && (
+                <button
+                  onClick={() => deleteComment(comment.id)}
+                  aria-label={t('delete')}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 hover:text-red-600"
+                >
+                  <Trash2 size={15} />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="flex gap-2">
+          <input
+            className="field"
+            placeholder={t('writeComment')}
+            value={commentText}
+            maxLength={1000}
+            onChange={(e) => setCommentText(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && sendComment()}
+          />
+          <button
+            onClick={sendComment}
+            disabled={sendingComment || commentText.trim().length === 0}
+            aria-label={t('send')}
+            className="btn btn-primary shrink-0 px-4"
+          >
+            <Send size={18} />
+          </button>
+        </div>
+      </Sheet>
+
       {/* Settle-up dialog */}
       <Sheet
         open={settlementBalance !== null}
@@ -1619,6 +1867,7 @@ function ExpenseFields({
   categoriesEnabled,
   splitTypeLabels,
   t,
+  onPhotoError,
 }: {
   draft: ExpenseDraft;
   onChange: (draft: ExpenseDraft) => void;
@@ -1626,7 +1875,9 @@ function ExpenseFields({
   categoriesEnabled: boolean;
   splitTypeLabels: Record<SplitType, string>;
   t: (key: TranslationKey) => string;
+  onPhotoError: (message: string) => void;
 }) {
+  const { currencies } = useCurrency();
   const set = (changes: Partial<ExpenseDraft>) => onChange({ ...draft, ...changes });
   const selected = new Set(draft.participantIds);
   const allSelected = members.length > 0 && members.every((member) => selected.has(member.id));
@@ -1652,27 +1903,49 @@ function ExpenseFields({
         onChange={(e) => set({ description: e.target.value })}
       />
 
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
-        <div className="relative">
-          <input
-            className="field pr-10"
-            placeholder={t('amount')}
-            type="number"
-            inputMode="decimal"
-            value={draft.amount}
-            onChange={(e) => set({ amount: e.target.value })}
-          />
-          <span className="pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 text-slate-400">
-            ₸
-          </span>
-        </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_7rem] gap-3">
         <input
-          className="field w-36 px-3"
+          className="field"
+          placeholder={t('amount')}
+          type="number"
+          inputMode="decimal"
+          value={draft.amount}
+          onChange={(e) => set({ amount: e.target.value })}
+        />
+        <select
+          className="field px-3"
+          aria-label={t('currency')}
+          value={draft.currency}
+          onChange={(e) => set({ currency: e.target.value })}
+        >
+          {(currencies.includes(draft.currency) ? currencies : [draft.currency, ...currencies]).map(
+            (code) => (
+              <option key={code} value={code}>
+                {code}
+              </option>
+            )
+          )}
+        </select>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <input
+          className="field px-3"
           type="date"
           aria-label={t('date')}
           value={draft.date}
           onChange={(e) => set({ date: e.target.value })}
         />
+        <select
+          className="field px-3"
+          aria-label={t('repeat')}
+          value={draft.repeat}
+          onChange={(e) => set({ repeat: e.target.value as RepeatOption })}
+        >
+          <option value="none">{t('repeatNone')}</option>
+          <option value="weekly">{t('repeatWeekly')}</option>
+          <option value="monthly">{t('repeatMonthly')}</option>
+        </select>
       </div>
 
       <select className="field" value={draft.paidBy} onChange={(e) => set({ paidBy: e.target.value })}>
@@ -1738,7 +2011,8 @@ function ExpenseFields({
         </div>
         {perPerson !== null && (
           <p className="mt-2 text-sm text-slate-500">
-            <Money value={perPerson} className="font-semibold text-slate-700" /> × {included.length}
+            <Money value={perPerson} currency={draft.currency} className="font-semibold text-slate-700" /> ×{' '}
+            {included.length}
           </p>
         )}
       </div>
@@ -1756,6 +2030,7 @@ function ExpenseFields({
         <SplitValuesEditor
           members={included}
           splitType={draft.splitType}
+          currency={draft.currency}
           values={draft.splitValues}
           onChange={(splitValues) => set({ splitValues })}
         />
@@ -1768,6 +2043,41 @@ function ExpenseFields({
         value={draft.notes}
         onChange={(e) => set({ notes: e.target.value })}
       />
+
+      {draft.receipt ? (
+        <div className="flex items-center gap-3 rounded-2xl bg-slate-50 p-2">
+          {/* eslint-disable-next-line @next/next/no-img-element -- local photo preview */}
+          <img src={draft.receipt} alt={t('receipt')} className="h-14 w-14 rounded-xl object-cover" />
+          <span className="flex-1 text-sm font-medium">{t('receipt')}</span>
+          <button
+            type="button"
+            onClick={() => set({ receipt: '' })}
+            className="rounded-xl px-3 py-2 text-sm font-medium text-red-600 hover:bg-red-50"
+          >
+            {t('removeReceipt')}
+          </button>
+        </div>
+      ) : (
+        <label className="flex cursor-pointer items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-300 p-3 text-sm font-medium text-slate-600 transition hover:bg-slate-50">
+          <Camera size={18} />
+          {t('addReceipt')}
+          <input
+            type="file"
+            accept="image/*"
+            className="sr-only"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              try {
+                set({ receipt: await compressImage(file) });
+              } catch {
+                onPhotoError(t('photoTooLarge'));
+              }
+            }}
+          />
+        </label>
+      )}
     </>
   );
 }
@@ -1874,11 +2184,13 @@ function SettlementRow({
   from,
   to,
   amount,
+  currency,
   paidLabel,
 }: {
   from: string;
   to: string;
   amount: number;
+  currency: string;
   paidLabel: string;
 }) {
   return (
@@ -1890,7 +2202,7 @@ function SettlementRow({
         <span className="font-semibold text-slate-900">{from}</span> {paidLabel}{' '}
         <span className="font-semibold text-slate-900">{to}</span>
       </p>
-      <Money value={amount} className="font-semibold text-emerald-700" />
+      <Money value={amount} currency={currency} className="font-semibold text-emerald-700" />
     </div>
   );
 }
@@ -1926,11 +2238,13 @@ function SplitTypePicker({
 function SplitValuesEditor({
   members,
   splitType,
+  currency,
   values,
   onChange,
 }: {
   members: Member[];
   splitType: SplitType;
+  currency: string;
   values: Record<number, string>;
   onChange: (values: Record<number, string>) => void;
 }) {
@@ -1944,7 +2258,7 @@ function SplitValuesEditor({
           <span className="min-w-0 flex-1 truncate text-sm font-medium">{member.name}</span>
           <div className="relative w-32">
             <input
-              className="field h-10 rounded-xl bg-white pr-8 text-right"
+              className="field h-10 rounded-xl bg-white pr-12 text-right"
               type="number"
               inputMode="decimal"
               placeholder="0"
@@ -1952,13 +2266,13 @@ function SplitValuesEditor({
               onChange={(e) => onChange({ ...values, [member.id]: e.target.value })}
             />
             <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-sm text-slate-400">
-              {splitType === 'percentage' ? '%' : '₸'}
+              {splitType === 'percentage' ? '%' : currency}
             </span>
           </div>
         </div>
       ))}
       <p className="pt-1 text-right text-xs font-medium text-slate-500 tabular-nums">
-        Σ {formatMoney(total)} {splitType === 'percentage' ? '%' : '₸'}
+        Σ {formatMoney(total)} {splitType === 'percentage' ? '%' : currency}
       </p>
     </div>
   );

@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AuthProvider } from "./components/AuthProvider";
+import { CurrencyProvider } from "./components/CurrencyProvider";
 import { NativeBridge } from "./components/NativeBridge";
 import { LanguageProvider } from "./i18n/LanguageProvider";
 import "./globals.css";
@@ -41,7 +42,9 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col">
         <NativeBridge />
         <LanguageProvider>
-          <AuthProvider>{children}</AuthProvider>
+          <AuthProvider>
+            <CurrencyProvider>{children}</CurrencyProvider>
+          </AuthProvider>
         </LanguageProvider>
       </body>
     </html>
