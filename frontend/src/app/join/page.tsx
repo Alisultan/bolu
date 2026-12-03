@@ -1,8 +1,11 @@
 'use client';
 
 import { Suspense, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { LogIn, Wallet } from 'lucide-react';
 
+import { Avatar } from '../components/ui';
 import { FeedbackMessage, useFeedback } from '../components/useFeedback';
 import { LanguageSwitcher } from '../i18n/LanguageSwitcher';
 import { useLanguage } from '../i18n/LanguageProvider';
@@ -119,49 +122,68 @@ function JoinInvite() {
   };
 
   return (
-    <main className="min-h-screen bg-gray-100 p-4 sm:p-10">
-      <div className="mx-auto max-w-2xl">
-        <div className="mb-6">
-          <LanguageSwitcher />
+    <div className="min-h-screen bg-gradient-to-br from-emerald-600 to-teal-700">
+      <div className="safe-top safe-bottom mx-auto flex min-h-screen max-w-md flex-col px-4 py-6">
+        <div className="flex items-center justify-between text-white">
+          <Link href="/" className="flex items-center gap-2">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/15">
+              <Wallet size={20} />
+            </span>
+            <span className="text-lg font-bold tracking-tight">Bolu</span>
+          </Link>
+          <div className="rounded-full bg-white/90">
+            <LanguageSwitcher />
+          </div>
         </div>
 
-        <section className="rounded-2xl bg-white p-6 shadow">
-          <h1 className="text-3xl font-bold">{t('joinGroup')}</h1>
+        <section className="card mt-auto mb-auto p-6">
+          <p className="text-sm font-medium text-slate-500">{t('youAreInvited')}</p>
 
-          <div className="mt-5 space-y-4">
-            <p className="text-sm text-gray-500">
-              {t('inviteCode')}:{' '}
-              <span className="font-mono font-semibold text-black">
-                {inviteCode}
+          <div className="mt-3 mb-6 flex items-center gap-3">
+            {group ? (
+              <>
+                <Avatar name={group.name} size="lg" />
+                <h1 className="min-w-0 truncate text-2xl font-bold tracking-tight">
+                  {group.name}
+                </h1>
+              </>
+            ) : (
+              <h1 className="text-2xl font-bold tracking-tight">{t('joinGroup')}</h1>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            <p className="flex items-center justify-between rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-500">
+              {t('inviteCode')}
+              <span className="font-mono text-base font-semibold tracking-[0.2em] text-slate-900">
+                {inviteCode || '------'}
               </span>
             </p>
 
-            {group && (
-              <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 font-medium">
-                {group.name}
-              </p>
-            )}
-
             <input
-              className="w-full rounded-xl border p-3"
+              className="field"
               placeholder={t('yourName')}
               value={userName}
               onChange={(event) => setUserName(event.target.value)}
+              onKeyDown={(event) => event.key === 'Enter' && joinGroup()}
               disabled={!group || loadingInvite || joiningGroup}
             />
 
             <button
               onClick={joinGroup}
               disabled={!group || loadingInvite || joiningGroup}
-              className="w-full rounded-xl bg-black px-5 py-3 text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400 sm:w-auto"
+              className="btn btn-primary w-full"
             >
+              <LogIn size={18} />
               {joiningGroup || loadingInvite ? t('joining') : t('join')}
             </button>
 
-            <FeedbackMessage feedback={inviteFeedback.feedback} />
+            <div className="empty:hidden">
+              <FeedbackMessage feedback={inviteFeedback.feedback} />
+            </div>
           </div>
         </section>
       </div>
-    </main>
+    </div>
   );
 }

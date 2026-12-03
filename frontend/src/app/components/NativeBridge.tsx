@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 
+import { closeTopSheet } from './ui';
+
 // Phone-only behaviour for the iOS/Android apps. Does nothing on the web.
 export function NativeBridge() {
   const router = useRouter();
@@ -15,6 +17,8 @@ export function NativeBridge() {
     // Android hardware back button: go back a page, or leave the app on the
     // home screen.
     const backListener = App.addListener('backButton', ({ canGoBack }) => {
+      if (closeTopSheet()) return;
+
       if (canGoBack) {
         window.history.back();
       } else {

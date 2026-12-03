@@ -135,6 +135,12 @@ export const translations = {
     yourName: 'Your Name',
     copyInviteCode: 'Copy Invite Code',
     copyInviteLink: 'Copy Invite Link',
+    appTagline: 'Split expenses with family and friends',
+    language: 'Language',
+    paidByMember: 'Who paid how much',
+    spentByCategory: 'Spent by category',
+    shareInviteLink: 'Share invite link',
+    youAreInvited: 'You are invited to join',
   },
   ru: {
     add: 'Добавить',
@@ -264,6 +270,12 @@ export const translations = {
     yourName: 'Ваше имя',
     copyInviteCode: 'Скопировать код приглашения',
     copyInviteLink: 'Скопировать ссылку приглашения',
+    appTagline: 'Делите расходы с семьёй и друзьями',
+    language: 'Язык',
+    paidByMember: 'Кто сколько заплатил',
+    spentByCategory: 'Расходы по категориям',
+    shareInviteLink: 'Поделиться ссылкой',
+    youAreInvited: 'Вас пригласили в группу',
   },
   kz: {
     add: 'Қосу',
@@ -393,6 +405,12 @@ export const translations = {
     yourName: 'Сіздің атыңыз',
     copyInviteCode: 'Шақыру кодын көшіру',
     copyInviteLink: 'Шақыру сілтемесін көшіру',
+    appTagline: 'Шығындарды отбасы және достармен бөлісіңіз',
+    language: 'Тіл',
+    paidByMember: 'Кім қанша төледі',
+    spentByCategory: 'Санаттар бойынша шығын',
+    shareInviteLink: 'Шақыру сілтемесімен бөлісу',
+    youAreInvited: 'Сізді топқа шақырды',
   },
 } as const;
 

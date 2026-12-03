@@ -1,15 +1,37 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Capacitor } from '@capacitor/core';
+import { Clipboard } from '@capacitor/clipboard';
 import { Share } from '@capacitor/share';
+import {
+  ArrowLeftRight,
+  CheckCircle2,
+  Copy,
+  Pencil,
+  Plus,
+  Receipt,
+  Share2,
+  Trash2,
+  UserPlus,
+} from 'lucide-react';
 
+import { Avatar, Money, Sheet, formatMoney as formatMoneyValue } from '../components/ui';
 import { FeedbackMessage, useFeedback } from '../components/useFeedback';
 import { useLanguage } from '../i18n/LanguageProvider';
 import type { Language, TranslationKey } from '../i18n/translations';
 import { apiUrl } from '../lib/api';
-import { inviteLink } from '../lib/routes';
+import { groupHref, inviteLink } from '../lib/routes';
+
+const isNative = Capacitor.isNativePlatform();
+
+// Copy text, using the native clipboard inside the phone apps.
+const copyText = (text: string) =>
+  isNative
+    ? Clipboard.write({ string: text })
+    : navigator.clipboard.writeText(text);
 
 type User = {
   id: number;
@@ -173,10 +195,7 @@ export default function GroupWorkspace({ section }: Props) {
         ?.labelKey || 'other'
     );
 
-  const formatMoney = (value: number) =>
-    value.toLocaleString(undefined, {
-      maximumFractionDigits: 2,
-    });
+  const formatMoney = formatMoneyValue;
 
   const localeByLanguage: Record<Language, string> = {
     en: 'en-US',
@@ -688,7 +707,7 @@ export default function GroupWorkspace({ section }: Props) {
     if (!group?.invite_code) return;
 
     try {
-      await navigator.clipboard.writeText(group.invite_code);
+      await copyText(group.invite_code);
       inviteFeedback.showSuccess(t('inviteCodeCopied'));
     } catch {
       inviteFeedback.showError(t('apiRequestFailed'));
@@ -702,13 +721,13 @@ export default function GroupWorkspace({ section }: Props) {
 
     try {
       // In the phone apps, open the system share sheet (WhatsApp, Telegram...).
-      if (Capacitor.isNativePlatform()) {
+      if (isNative) {
         // Closing the share sheet without sharing rejects; that's not an error.
         await Share.share({ title: group.name, url: link }).catch(() => {});
         return;
       }
 
-      await navigator.clipboard.writeText(link);
+      await copyText(link);
       inviteFeedback.showSuccess(t('inviteLinkCopied'));
     } catch {
       inviteFeedback.showError(t('apiRequestFailed'));
@@ -866,246 +885,270 @@ export default function GroupWorkspace({ section }: Props) {
     loadGroupPage();
   }, [groupId, showPageError, t]);
 
+  const paidByMember = members
+    .map((member) => ({
+      name: member.name,
+      total: expenses
+        .filter((expense) => expense.paid_by === member.id)
+        .reduce((sum, expense) => sum + expense.amount, 0),
+    }))
+    .filter((row) => row.total > 0)
+    .sort((a, b) => b.total - a.total);
+
+  const spentByCategory = expenseCategories
+    .map((expenseCategory) => ({
+      name: t(expenseCategory.labelKey),
+      total: expenses
+        .filter((expense) => (expense.category || 'Other') === expenseCategory.value)
+        .reduce((sum, expense) => sum + expense.amount, 0),
+    }))
+    .filter((row) => row.total > 0)
+    .sort((a, b) => b.total - a.total);
+
   return (
     <>
-        {/* Header */}
-        <div className="mb-8">
-          <h1 className="text-4xl font-bold">
-            {group ? group.name : `Group #${groupId}`}
-          </h1>
-          <div className="mt-4">
-            <FeedbackMessage feedback={pageFeedback.feedback} />
-          </div>
-        </div>
+      {/* Header */}
+      <div className="mb-6">
+        <h1 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
+          {group ? group.name : ' '}
+        </h1>
 
-        {section === 'overview' && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="bg-white p-6 rounded-2xl shadow">
-                <p className="text-sm text-gray-500">{t('totalSpent')}</p>
-                <p className="text-3xl font-bold mt-2">
-                  {formatMoney(totalSpent)} ₸
-                </p>
-              </div>
-
-              <div className="bg-white p-6 rounded-2xl shadow">
-                <p className="text-sm text-gray-500">{t('outstanding')}</p>
-                <p className="text-3xl font-bold mt-2">
-                  {formatMoney(totalOutstanding)} ₸
-                </p>
-              </div>
-
-              <div className="bg-white p-6 rounded-2xl shadow">
-                <p className="text-sm text-gray-500">{t('settled')}</p>
-                <p className="text-3xl font-bold mt-2">
-                  {formatMoney(totalSettled)} ₸
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <section className="bg-white p-6 rounded-2xl shadow">
-                <h2 className="text-2xl font-semibold mb-4">{t('balances')}</h2>
-
-                <div className="space-y-4">
-                  {balances.length === 0 && (
-                    <p className="text-green-700 bg-green-50 border border-green-200 rounded-xl p-4">
-                      {t('everyoneSettled')}
-                    </p>
-                  )}
-
-                  {balances.slice(0, 3).map((balance, index) => (
-                    <div
-                      key={index}
-                      className="border border-red-200 rounded-2xl p-5 bg-red-50"
-                    >
-                      <p className="text-red-700 font-medium">
-                        {balance.from_user_name} {t('owes')}{' '}
-                        {balance.to_user_name}
-                      </p>
-
-                      <p className="text-2xl font-bold text-red-700">
-                        {formatMoney(balance.amount)} ₸
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="bg-white p-6 rounded-2xl shadow">
-                <h2 className="text-2xl font-semibold mb-4">
-                  {t('recentExpenses')}
-                </h2>
-
-                <div className="space-y-4">
-                  {recentExpenses.length === 0 && (
-                    <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
-                      {t('noExpensesYet')}
-                    </p>
-                  )}
-
-                  {recentExpenses.map((expense) => (
-                    <div
-                      key={expense.id}
-                      className="border rounded-2xl p-5 bg-gray-50"
-                    >
-                      <p className="font-medium">{expense.description}</p>
-                      <p className="text-2xl font-bold mt-2">
-                        {formatMoney(expense.amount)} ₸
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="bg-white p-6 rounded-2xl shadow">
-                <h2 className="text-2xl font-semibold mb-4">
-                  {t('recentSettlements')}
-                </h2>
-
-                <div className="space-y-4">
-                  {recentSettlements.length === 0 && (
-                    <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
-                      {t('noSettlementsYet')}
-                    </p>
-                  )}
-
-                  {recentSettlements.map((settlement) => (
-                    <div
-                      key={settlement.id}
-                      className="border rounded-2xl p-5 bg-gray-50"
-                    >
-                      <p className="font-medium">
-                        {settlement.from_user_name ||
-                          getMemberName(settlement.from_user_id)}{' '}
-                        {t('paid')}{' '}
-                        {settlement.to_user_name ||
-                          getMemberName(settlement.to_user_id)}
-                      </p>
-
-                      <p className="text-2xl font-bold mt-2">
-                        {formatMoney(settlement.amount)} ₸
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="bg-white p-6 rounded-2xl shadow">
-                <h2 className="text-2xl font-semibold mb-4">
-                  {t('recentActivity')}
-                </h2>
-
-                <div className="space-y-4">
-                  {activities.length === 0 && (
-                    <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
-                      {t('noActivityYet')}
-                    </p>
-                  )}
-
-                  {activities.slice(0, 6).map((activity) => (
-                    <div
-                      key={activity.id}
-                      className="border rounded-2xl p-5 bg-gray-50"
-                    >
-                      <p className="font-medium">
-                        {formatActivityText(activity)}
-                      </p>
-                      <p className="mt-2 text-sm text-gray-500">
-                        {formatActivityDate(activity.created_at)}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            </div>
-          </div>
-        )}
-
-        {section === 'members' && (
-          <section className="bg-white p-6 rounded-2xl shadow">
-            <h2 className="text-2xl font-semibold mb-4">
-              {t('members')} ({members.length})
-            </h2>
-
-            <div className="space-y-3 mb-5">
-              {members.length === 0 && (
-                <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
-                  {t('noMembersYet')}
-                </p>
-              )}
-
-              {members.map((member) => (
-                <div
-                  key={member.id}
-                  className="border rounded-xl p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <span className="font-medium">{member.name}</span>
-
-                  <button
-                    onClick={() =>
-                      setConfirmAction({
-                        type: 'delete-member',
-                        userId: member.id,
-                        message:
-                          `${t('removeMemberConfirmationPrefix')} ${member.name} ${t('removeMemberConfirmationSuffix')}`.trim(),
-                      })
-                    }
-                    className="text-red-600 hover:underline text-sm"
-                  >
-                    {t('delete')}
-                  </button>
-                </div>
+        {members.length > 0 && (
+          <div className="mt-3 flex items-center gap-3">
+            <div className="flex -space-x-2">
+              {members.slice(0, 5).map((member) => (
+                <span key={member.id} className="rounded-full ring-2 ring-[#f4f5f7]">
+                  <Avatar name={member.name} size="sm" />
+                </span>
               ))}
             </div>
-
-            <div className="flex flex-col gap-3 sm:flex-row">
-              <input
-                className="border p-3 rounded-xl w-full"
-                placeholder={t('memberName')}
-                value={memberName}
-                onChange={(e) => setMemberName(e.target.value)}
-              />
-
-              <button
-                onClick={addMember}
-                disabled={addingMember}
-                className="bg-black text-white px-5 py-2 rounded-xl hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400"
-              >
-                {addingMember ? t('adding') : t('add')}
-              </button>
-            </div>
-
-            <div className="mt-4">
-              <FeedbackMessage feedback={memberFeedback.feedback} />
-            </div>
-          </section>
+            <span className="text-sm text-slate-500">
+              {members.length} · {t('members').toLowerCase()}
+            </span>
+          </div>
         )}
 
-        {section === 'expenses' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-4">
-                {t('addExpense')}
-              </h2>
+        <div className="mt-4 empty:hidden">
+          <FeedbackMessage feedback={pageFeedback.feedback} />
+        </div>
+      </div>
 
+      {section === 'overview' && (
+        <div className="space-y-5">
+          <div className="overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-600 to-teal-700 p-6 text-white shadow-lg shadow-emerald-900/10">
+            <p className="text-sm font-medium text-emerald-100">{t('totalSpent')}</p>
+            <p className="mt-1 text-4xl font-bold tracking-tight">
+              <Money value={totalSpent} />
+            </p>
+
+            <div className="mt-6 grid grid-cols-2 gap-3">
+              <div className="rounded-2xl bg-white/10 p-4">
+                <p className="text-xs font-medium text-emerald-100">{t('outstanding')}</p>
+                <p className="mt-1 text-lg font-semibold">
+                  <Money value={totalOutstanding} />
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/10 p-4">
+                <p className="text-xs font-medium text-emerald-100">{t('settled')}</p>
+                <p className="mt-1 text-lg font-semibold">
+                  <Money value={totalSettled} />
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            <section className="card">
+              <div className="mb-4 flex items-center justify-between">
+                <h2 className="text-lg font-semibold">{t('balances')}</h2>
+                {balances.length > 0 && (
+                  <Link
+                    href={groupHref(groupId, 'settlements')}
+                    className="text-sm font-semibold text-emerald-700"
+                  >
+                    {t('settle')} →
+                  </Link>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {balances.length === 0 && (
+                  <p className="flex items-center gap-2 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800">
+                    <CheckCircle2 size={18} />
+                    {t('everyoneSettled')}
+                  </p>
+                )}
+
+                {balances.slice(0, 3).map((balance, index) => (
+                  <BalanceRow
+                    key={index}
+                    balance={balance}
+                    owesLabel={t('owes')}
+                  />
+                ))}
+              </div>
+            </section>
+
+            <section className="card">
+              <h2 className="card-title">{t('recentExpenses')}</h2>
+
+              <div className="space-y-1">
+                {recentExpenses.length === 0 && (
+                  <p className="empty">{t('noExpensesYet')}</p>
+                )}
+
+                {recentExpenses.map((expense) => (
+                  <div key={expense.id} className="flex items-center gap-3 py-2">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-slate-100 text-slate-600">
+                      <Receipt size={18} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium">{expense.description}</p>
+                      <p className="truncate text-sm text-slate-500">
+                        {t('paidBy')} {getMemberName(expense.paid_by)}
+                      </p>
+                    </div>
+                    <Money value={expense.amount} className="font-semibold" />
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="card">
+              <h2 className="card-title">{t('recentSettlements')}</h2>
+
+              <div className="space-y-1">
+                {recentSettlements.length === 0 && (
+                  <p className="empty">{t('noSettlementsYet')}</p>
+                )}
+
+                {recentSettlements.map((settlement) => (
+                  <SettlementRow
+                    key={settlement.id}
+                    from={settlement.from_user_name || getMemberName(settlement.from_user_id)}
+                    to={settlement.to_user_name || getMemberName(settlement.to_user_id)}
+                    amount={settlement.amount}
+                    paidLabel={t('paid')}
+                  />
+                ))}
+              </div>
+            </section>
+
+            <section className="card">
+              <h2 className="card-title">{t('recentActivity')}</h2>
+
+              <div>
+                {activities.length === 0 && (
+                  <p className="empty">{t('noActivityYet')}</p>
+                )}
+
+                <ol className="relative space-y-4 border-l border-slate-200 pl-5">
+                  {activities.slice(0, 6).map((activity) => (
+                    <li key={activity.id} className="relative">
+                      <span className="absolute top-1.5 -left-[25px] h-2.5 w-2.5 rounded-full bg-emerald-500 ring-4 ring-white" />
+                      <p className="text-sm font-medium text-slate-800">
+                        {formatActivityText(activity)}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {formatActivityDate(activity.created_at)}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {section === 'members' && (
+        <section className="card">
+          <h2 className="card-title">
+            {t('members')} ({members.length})
+          </h2>
+
+          <div className="mb-5 divide-y divide-slate-100">
+            {members.length === 0 && (
+              <p className="empty">{t('noMembersYet')}</p>
+            )}
+
+            {members.map((member) => (
+              <div key={member.id} className="flex items-center gap-3 py-3">
+                <Avatar name={member.name} />
+                <span className="min-w-0 flex-1 truncate font-medium">{member.name}</span>
+
+                <button
+                  onClick={() =>
+                    setConfirmAction({
+                      type: 'delete-member',
+                      userId: member.id,
+                      message:
+                        `${t('removeMemberConfirmationPrefix')} ${member.name} ${t('removeMemberConfirmationSuffix')}`.trim(),
+                    })
+                  }
+                  aria-label={`${t('delete')} ${member.name}`}
+                  className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 transition hover:bg-red-50 hover:text-red-600"
+                >
+                  <Trash2 size={18} />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <input
+              className="field"
+              placeholder={t('memberName')}
+              value={memberName}
+              onChange={(e) => setMemberName(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && addMember()}
+            />
+
+            <button
+              onClick={addMember}
+              disabled={addingMember}
+              className="btn btn-primary shrink-0"
+            >
+              <UserPlus size={18} />
+              {addingMember ? t('adding') : t('add')}
+            </button>
+          </div>
+
+          <div className="mt-4 empty:hidden">
+            <FeedbackMessage feedback={memberFeedback.feedback} />
+          </div>
+        </section>
+      )}
+
+      {section === 'expenses' && (
+        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+          <section className="card">
+            <h2 className="card-title">{t('addExpense')}</h2>
+
+            <div className="space-y-3">
               <input
-                className="border p-3 rounded-xl w-full mb-3"
+                className="field"
                 placeholder={t('descriptionPlaceholder')}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
               />
 
-              <input
-                className="border p-3 rounded-xl w-full mb-3"
-                placeholder={t('amount')}
-                type="number"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-              />
+              <div className="relative">
+                <input
+                  className="field pr-10"
+                  placeholder={t('amount')}
+                  type="number"
+                  inputMode="decimal"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                />
+                <span className="pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 text-slate-400">
+                  ₸
+                </span>
+              </div>
 
               <select
-                className="border p-3 rounded-xl w-full mb-3"
+                className="field"
                 value={paidBy}
                 onChange={(e) => setPaidBy(e.target.value)}
               >
@@ -1119,12 +1162,10 @@ export default function GroupWorkspace({ section }: Props) {
               </select>
 
               {group?.categories_enabled && (
-                <div className="mb-3">
-                  <label className="block text-sm font-medium mb-2">
-                    {t('category')}
-                  </label>
+                <div>
+                  <label className="label">{t('category')}</label>
                   <select
-                    className="border p-3 rounded-xl w-full"
+                    className="field"
                     value={category}
                     onChange={(e) => setCategory(e.target.value)}
                   >
@@ -1140,570 +1181,493 @@ export default function GroupWorkspace({ section }: Props) {
                 </div>
               )}
 
-              <div className="mb-3">
-                <label className="block text-sm font-medium mb-2">
-                  {t('splitType')}
-                </label>
-                <select
-                  className="border p-3 rounded-xl w-full"
+              <div>
+                <label className="label">{t('splitType')}</label>
+                <SplitTypePicker
                   value={splitType}
-                  onChange={(e) => {
-                    setSplitType(e.target.value as SplitType);
+                  labels={splitTypeLabels}
+                  onChange={(nextSplitType) => {
+                    setSplitType(nextSplitType);
                     resetSplitValues();
                   }}
-                >
-                  <option value="equal">{t('equalSplit')}</option>
-                  <option value="percentage">{t('percentageSplit')}</option>
-                  <option value="exact">{t('exactSplit')}</option>
-                </select>
+                />
               </div>
 
               {splitType !== 'equal' && (
-                <div className="border rounded-xl p-4 mb-3 bg-gray-50 space-y-3">
-                  {members.map((member) => (
-                    <div key={member.id}>
-                      <label className="block text-sm font-medium mb-1">
-                        {member.name}
-                      </label>
-                      <input
-                        className="border p-3 rounded-xl w-full bg-white"
-                        placeholder={
-                          splitType === 'exact' ? t('amount') : t('percentage')
-                        }
-                        type="number"
-                        value={splitValues[member.id] || ''}
-                        onChange={(e) =>
-                          setSplitValues({
-                            ...splitValues,
-                            [member.id]: e.target.value,
-                          })
-                        }
-                      />
-                    </div>
-                  ))}
-                </div>
+                <SplitValuesEditor
+                  members={members}
+                  splitType={splitType}
+                  values={splitValues}
+                  onChange={setSplitValues}
+                />
               )}
 
               <button
                 onClick={addExpense}
                 disabled={addingExpense}
-                className="bg-black text-white px-5 py-2 rounded-xl hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400"
+                className="btn btn-primary w-full"
               >
+                <Plus size={18} />
                 {addingExpense ? t('adding') : t('addExpense')}
               </button>
 
-              <div className="mt-4">
+              <div className="empty:hidden">
                 <FeedbackMessage feedback={expenseFormFeedback.feedback} />
               </div>
-            </section>
+            </div>
+          </section>
 
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-4">
-                {t('expenses')} ({expenses.length})
-              </h2>
+          <section className="card">
+            <h2 className="card-title">
+              {t('expenses')} ({expenses.length})
+            </h2>
 
-              <div className="mb-4">
-                <FeedbackMessage feedback={expenseListFeedback.feedback} />
-              </div>
+            <div className="mb-4 empty:hidden">
+              <FeedbackMessage feedback={expenseListFeedback.feedback} />
+            </div>
 
-              <div className="space-y-4">
-                {expenses.length === 0 && (
-                  <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
-                    {t('noExpensesYet')}
-                  </p>
-                )}
+            <div className="space-y-3">
+              {expenses.length === 0 && (
+                <p className="empty">{t('noExpensesYet')}</p>
+              )}
 
-                {expenses.map((expense) => {
-                  const payer = members.find((m) => m.id === expense.paid_by);
-                  const isEditing = editingExpenseId === expense.id;
+              {[...expenses].reverse().map((expense) => {
+                const payer = members.find((m) => m.id === expense.paid_by);
+                const isEditing = editingExpenseId === expense.id;
 
-                  return (
-                    <div
-                      key={expense.id}
-                      className="border rounded-2xl px-5 pt-4 pb-5 bg-gray-50"
-                    >
-                      {isEditing ? (
-                        <div className="space-y-3">
-                          <input
-                            className="border p-3 rounded-xl w-full bg-white"
-                            placeholder={t('descriptionPlaceholder')}
-                            value={editDescription}
-                            onChange={(e) =>
-                              setEditDescription(e.target.value)
-                            }
-                          />
+                return (
+                  <div
+                    key={expense.id}
+                    className="rounded-2xl p-4 ring-1 ring-slate-200/80"
+                  >
+                    {isEditing ? (
+                      <div className="space-y-3">
+                        <input
+                          className="field"
+                          placeholder={t('descriptionPlaceholder')}
+                          value={editDescription}
+                          onChange={(e) => setEditDescription(e.target.value)}
+                        />
 
-                          <input
-                            className="border p-3 rounded-xl w-full bg-white"
-                            placeholder={t('amount')}
-                            type="number"
-                            value={editAmount}
-                            onChange={(e) => setEditAmount(e.target.value)}
-                          />
+                        <input
+                          className="field"
+                          placeholder={t('amount')}
+                          type="number"
+                          inputMode="decimal"
+                          value={editAmount}
+                          onChange={(e) => setEditAmount(e.target.value)}
+                        />
 
+                        <select
+                          className="field"
+                          value={editPaidBy}
+                          onChange={(e) => setEditPaidBy(e.target.value)}
+                        >
+                          <option value="">{t('whoPaid')}</option>
+
+                          {members.map((member) => (
+                            <option key={member.id} value={member.id}>
+                              {member.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        {group?.categories_enabled && (
                           <select
-                            className="border p-3 rounded-xl w-full bg-white"
-                            value={editPaidBy}
-                            onChange={(e) => setEditPaidBy(e.target.value)}
+                            className="field"
+                            value={editCategory}
+                            onChange={(e) => setEditCategory(e.target.value)}
                           >
-                            <option value="">{t('whoPaid')}</option>
-
-                            {members.map((member) => (
-                              <option key={member.id} value={member.id}>
-                                {member.name}
+                            {expenseCategories.map((expenseCategory) => (
+                              <option
+                                key={expenseCategory.value}
+                                value={expenseCategory.value}
+                              >
+                                {t(expenseCategory.labelKey)}
                               </option>
                             ))}
                           </select>
+                        )}
 
-                          {group?.categories_enabled && (
-                            <select
-                              className="border p-3 rounded-xl w-full bg-white"
-                              value={editCategory}
-                              onChange={(e) => setEditCategory(e.target.value)}
-                            >
-                              {expenseCategories.map((expenseCategory) => (
-                                <option
-                                  key={expenseCategory.value}
-                                  value={expenseCategory.value}
-                                >
-                                  {t(expenseCategory.labelKey)}
-                                </option>
-                              ))}
-                            </select>
-                          )}
+                        <SplitTypePicker
+                          value={editSplitType}
+                          labels={splitTypeLabels}
+                          onChange={(nextSplitType) => {
+                            setEditSplitType(nextSplitType);
+                            resetEditSplitValues();
+                          }}
+                        />
 
-                          <select
-                            className="border p-3 rounded-xl w-full bg-white"
-                            value={editSplitType}
-                            onChange={(e) => {
-                              setEditSplitType(e.target.value as SplitType);
-                              resetEditSplitValues();
-                            }}
+                        {editSplitType !== 'equal' && (
+                          <SplitValuesEditor
+                            members={members}
+                            splitType={editSplitType}
+                            values={editSplitValues}
+                            onChange={setEditSplitValues}
+                          />
+                        )}
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <button
+                            onClick={cancelExpenseEdit}
+                            disabled={savingExpense}
+                            className="btn btn-secondary btn-sm"
                           >
-                            <option value="equal">{t('equalSplit')}</option>
-                            <option value="percentage">
-                              {t('percentageSplit')}
-                            </option>
-                            <option value="exact">{t('exactSplit')}</option>
-                          </select>
+                            {t('cancel')}
+                          </button>
 
-                          {editSplitType !== 'equal' && (
-                            <div className="border rounded-xl p-4 bg-white space-y-3">
-                              {members.map((member) => (
-                                <div key={member.id}>
-                                  <label className="block text-sm font-medium mb-1">
-                                    {member.name}
-                                  </label>
-                                  <input
-                                    className="border p-3 rounded-xl w-full"
-                                    placeholder={
-                                      editSplitType === 'exact'
-                                        ? t('amount')
-                                        : t('percentage')
-                                    }
-                                    type="number"
-                                    value={editSplitValues[member.id] || ''}
-                                    onChange={(e) =>
-                                      setEditSplitValues({
-                                        ...editSplitValues,
-                                        [member.id]: e.target.value,
-                                      })
-                                    }
-                                  />
-                                </div>
-                              ))}
-                            </div>
-                          )}
-
-                          <div className="flex justify-end gap-3">
-                            <button
-                              onClick={cancelExpenseEdit}
-                              disabled={savingExpense}
-                              className="border px-4 py-2 rounded-xl hover:bg-gray-100 text-sm"
-                            >
-                              {t('cancel')}
-                            </button>
-
-                            <button
-                              onClick={saveExpenseEdit}
-                              disabled={savingExpense}
-                              className="bg-black text-white px-4 py-2 rounded-xl hover:bg-gray-800 text-sm disabled:cursor-not-allowed disabled:bg-gray-400"
-                            >
-                              {savingExpense ? t('saving') : t('save')}
-                            </button>
-                          </div>
+                          <button
+                            onClick={saveExpenseEdit}
+                            disabled={savingExpense}
+                            className="btn btn-primary btn-sm"
+                          >
+                            {savingExpense ? t('saving') : t('save')}
+                          </button>
                         </div>
-                      ) : (
-                        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-                          <div className="flex-1">
-                            <h3 className="font-semibold text-lg">
-                              {expense.description}
-                            </h3>
-
-                            <div className="mt-3 space-y-1 text-sm text-gray-600">
-                              <p>
-                                {t('total')}:{' '}
-                                <span className="font-medium text-black">
-                                  {formatMoney(expense.amount)} ₸
-                                </span>
-                              </p>
-
-                              <p>
-                                {t('paidBy')}:{' '}
-                                <span className="font-medium text-black">
-                                  {payer
-                                    ? payer.name
-                                    : `User #${expense.paid_by}`}
-                                  </span>
-                              </p>
-
-                              {group?.categories_enabled && (
-                                <p>
-                                  {t('category')}:{' '}
-                                  <span className="font-medium text-black">
-                                    {getCategoryLabel(expense.category)}
-                                  </span>
-                                </p>
-                              )}
-                            </div>
-
-                            <div className="mt-4">
-                              <p className="text-sm font-medium text-gray-900">
-                                {t('shares')}:
-                              </p>
-
-                              <div className="mt-2 space-y-1 text-sm text-gray-600">
-                                {expense.participants.map((participant) => (
-                                  <p key={participant.user_id}>
-                                    {participant.user_name ||
-                                      getMemberName(participant.user_id)}{' '}
-                                    -{' '}
-                                    <span className="font-medium text-black">
-                                      {formatMoney(participant.share_amount)} ₸
-                                    </span>
-                                  </p>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 flex-wrap items-center gap-4 pt-1 sm:gap-5">
-                            <span className="rounded-full border border-gray-200 bg-white px-3 py-1 text-xs font-medium text-gray-600">
-                              {splitTypeLabels[expense.split_type || 'equal']}
-                            </span>
-
-                            <div className="flex items-center gap-3">
-                              <button
-                                onClick={() => startEditingExpense(expense)}
-                                disabled={confirmingAction}
-                                className="text-blue-600 hover:underline text-sm leading-none"
-                              >
-                                {t('edit')}
-                              </button>
-
-                              <button
-                                onClick={() =>
-                                  setConfirmAction({
-                                    type: 'delete-expense',
-                                    expenseId: expense.id,
-                                    message: `${t('delete')} "${expense.description}"?`,
-                                  })
-                                }
-                                disabled={confirmingAction}
-                                className="text-red-600 hover:underline text-sm leading-none"
-                              >
-                                {t('delete')}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {section === 'settlements' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-4">{t('balances')}</h2>
-
-              <div className="mb-4">
-                <FeedbackMessage feedback={settlementFeedback.feedback} />
-              </div>
-
-              <div className="space-y-4">
-                {balances.length === 0 && (
-                  <p className="text-green-700 bg-green-50 border border-green-200 rounded-xl p-4">
-                    {t('everyoneSettled')}
-                  </p>
-                )}
-
-                {balances.map((balance, index) => (
-                  <div
-                    key={index}
-                    className="border border-red-200 rounded-2xl p-5 bg-red-50"
-                  >
-                    <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <p className="text-red-700 font-medium">
-                          {balance.from_user_name} {t('owes')}{' '}
-                          {balance.to_user_name}
-                        </p>
-
-                        <p className="text-2xl font-bold text-red-700">
-                          {formatMoney(balance.amount)} ₸
-                        </p>
                       </div>
+                    ) : (
+                      <div>
+                        <div className="flex items-start gap-3">
+                          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700">
+                            <Receipt size={20} />
+                          </span>
 
-                      <button
-                        onClick={() => openSettlementModal(balance)}
-                        disabled={recordingSettlement}
-                        className="bg-black text-white px-5 py-2 rounded-xl text-sm hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400"
-                      >
-                        {t('settle')}
-                      </button>
-                    </div>
+                          <div className="min-w-0 flex-1">
+                            <h3 className="truncate font-semibold">{expense.description}</h3>
+                            <p className="text-sm text-slate-500">
+                              {t('paidBy')}{' '}
+                              <span className="font-medium text-slate-700">
+                                {payer ? payer.name : `User #${expense.paid_by}`}
+                              </span>
+                            </p>
+                          </div>
+
+                          <Money value={expense.amount} className="text-lg font-bold" />
+                        </div>
+
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                          <span className="chip">
+                            {splitTypeLabels[expense.split_type || 'equal']}
+                          </span>
+                          {group?.categories_enabled && (
+                            <span className="chip">
+                              {t('category')}: {getCategoryLabel(expense.category)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="mt-3 rounded-xl bg-slate-50 p-3">
+                          <p className="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">
+                            {t('shares')}
+                          </p>
+                          <div className="space-y-1">
+                            {expense.participants.map((participant) => (
+                              <div
+                                key={participant.user_id}
+                                className="flex items-center justify-between text-sm"
+                              >
+                                <span className="truncate text-slate-600">
+                                  {participant.user_name ||
+                                    getMemberName(participant.user_id)}
+                                </span>
+                                <Money
+                                  value={participant.share_amount}
+                                  className="font-medium text-slate-900"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="mt-3 flex justify-end gap-2">
+                          <button
+                            onClick={() => startEditingExpense(expense)}
+                            disabled={confirmingAction}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-slate-600 transition hover:bg-slate-100"
+                          >
+                            <Pencil size={15} />
+                            {t('edit')}
+                          </button>
+
+                          <button
+                            onClick={() =>
+                              setConfirmAction({
+                                type: 'delete-expense',
+                                expenseId: expense.id,
+                                message: `${t('delete')} "${expense.description}"?`,
+                              })
+                            }
+                            disabled={confirmingAction}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-red-600 transition hover:bg-red-50"
+                          >
+                            <Trash2 size={15} />
+                            {t('delete')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            </section>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      )}
 
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-4">
-                {t('settlementHistory')}
-              </h2>
+      {section === 'settlements' && (
+        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
+          <section className="card">
+            <h2 className="card-title">{t('balances')}</h2>
 
-              <div className="space-y-4">
-                {settlements.length === 0 && (
-                  <p className="rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
-                    {t('noSettlementsYet')}
-                  </p>
-                )}
+            <div className="mb-4 empty:hidden">
+              <FeedbackMessage feedback={settlementFeedback.feedback} />
+            </div>
 
-                {settlements.map((settlement) => (
-                  <div
-                    key={settlement.id}
-                    className="border rounded-2xl p-5 bg-gray-50"
-                  >
-                    <p className="font-medium">
-                      {settlement.from_user_name ||
-                        getMemberName(settlement.from_user_id)}{' '}
-                      {t('paid')}{' '}
-                      {settlement.to_user_name ||
-                        getMemberName(settlement.to_user_id)}
-                    </p>
+            <div className="space-y-2">
+              {balances.length === 0 && (
+                <p className="flex items-center gap-2 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800">
+                  <CheckCircle2 size={18} />
+                  {t('everyoneSettled')}
+                </p>
+              )}
 
-                    <p className="text-2xl font-bold mt-2">
-                      {formatMoney(settlement.amount)} ₸
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </div>
-        )}
+              {balances.map((balance, index) => (
+                <BalanceRow
+                  key={index}
+                  balance={balance}
+                  owesLabel={t('owes')}
+                  action={
+                    <button
+                      onClick={() => openSettlementModal(balance)}
+                      disabled={recordingSettlement}
+                      className="btn btn-primary btn-sm"
+                    >
+                      {t('settle')}
+                    </button>
+                  }
+                />
+              ))}
+            </div>
+          </section>
 
-        {section === 'analytics' && (
-          <div className="space-y-4">
-            {expenses.length === 0 && settlements.length === 0 && (
-              <p className="rounded-xl border border-gray-200 bg-white p-4 text-sm text-gray-600 shadow">
-                {t('noAnalyticsYet')}
+          <section className="card">
+            <h2 className="card-title">{t('settlementHistory')}</h2>
+
+            <div className="space-y-1">
+              {settlements.length === 0 && (
+                <p className="empty">{t('noSettlementsYet')}</p>
+              )}
+
+              {settlements.map((settlement) => (
+                <SettlementRow
+                  key={settlement.id}
+                  from={settlement.from_user_name || getMemberName(settlement.from_user_id)}
+                  to={settlement.to_user_name || getMemberName(settlement.to_user_id)}
+                  amount={settlement.amount}
+                  paidLabel={t('paid')}
+                />
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {section === 'analytics' && (
+        <div className="space-y-5">
+          {expenses.length === 0 && settlements.length === 0 && (
+            <p className="card text-sm text-slate-500">{t('noAnalyticsYet')}</p>
+          )}
+
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+            <div className="card col-span-2 md:col-span-1">
+              <p className="text-sm text-slate-500">{t('totalSpent')}</p>
+              <p className="mt-1 text-2xl font-bold">
+                <Money value={totalSpent} />
               </p>
+            </div>
+
+            <div className="card">
+              <p className="text-sm text-slate-500">{t('expenses')}</p>
+              <p className="mt-1 text-2xl font-bold">{expenses.length}</p>
+            </div>
+
+            <div className="card">
+              <p className="text-sm text-slate-500">{t('settled')}</p>
+              <p className="mt-1 text-2xl font-bold">
+                <Money value={totalSettled} />
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {paidByMember.length > 0 && (
+              <section className="card">
+                <h2 className="card-title">{t('paidByMember')}</h2>
+                <BarList rows={paidByMember} />
+              </section>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="bg-white p-6 rounded-2xl shadow">
-                <p className="text-sm text-gray-500">{t('totalSpent')}</p>
-                <p className="text-3xl font-bold mt-2">
-                  {formatMoney(totalSpent)} ₸
-                </p>
-              </div>
-
-              <div className="bg-white p-6 rounded-2xl shadow">
-                <p className="text-sm text-gray-500">{t('expenses')}</p>
-                <p className="text-3xl font-bold mt-2">{expenses.length}</p>
-              </div>
-
-              <div className="bg-white p-6 rounded-2xl shadow">
-                <p className="text-sm text-gray-500">{t('settled')}</p>
-                <p className="text-3xl font-bold mt-2">
-                  {formatMoney(totalSettled)} ₸
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {section === 'settings' && (
-          <div className="space-y-6">
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-2">
-                {t('inviteCode')}
-              </h2>
-
-              <p className="mb-5 inline-flex rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 font-mono text-2xl font-bold tracking-widest">
-                {group?.invite_code || '------'}
-              </p>
-
-              <div className="flex flex-col gap-3 sm:flex-row">
-                <button
-                  onClick={copyInviteCode}
-                  className="bg-black text-white px-5 py-2 rounded-xl hover:bg-gray-800"
-                >
-                  {t('copyInviteCode')}
-                </button>
-
-                <button
-                  onClick={copyInviteLink}
-                  className="border px-5 py-2 rounded-xl hover:bg-gray-50"
-                >
-                  {t('copyInviteLink')}
-                </button>
-              </div>
-
-              <div className="mt-4">
-                <FeedbackMessage feedback={inviteFeedback.feedback} />
-              </div>
-            </section>
-
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-2">
-                {t('expenseCategories')}
-              </h2>
-              <p className="text-gray-600 mb-5">
-                {t('expenseCategoriesDescription')}
-              </p>
-
-              <label className="flex items-center gap-3 mb-5">
-                <input
-                  type="checkbox"
-                  checked={categoriesEnabled}
-                  onChange={(e) => setCategoriesEnabled(e.target.checked)}
-                />
-                <span className="font-medium">
-                  {t('enableCategories')}
-                </span>
-              </label>
-
-              <div className="flex items-center gap-4">
-                <button
-                  onClick={saveGroupSettings}
-                  disabled={savingSettings}
-                  className="bg-black text-white px-5 py-2 rounded-xl hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400"
-                >
-                  {savingSettings ? t('saving') : t('saveSettings')}
-                </button>
-              </div>
-
-              <div className="mt-4">
-                <FeedbackMessage feedback={settingsFeedback.feedback} />
-              </div>
-            </section>
-
-            <section className="bg-white p-6 rounded-2xl shadow">
-              <h2 className="text-2xl font-semibold mb-2">
-                {t('groupSettings')}
-              </h2>
-              <p className="text-gray-600 mb-6">
-                {t('manageGroupActions')}
-              </p>
-
-              <button
-                onClick={() =>
-                  setConfirmAction({
-                    type: 'delete-group',
-                    message: t('deleteGroupConfirmation'),
-                  })
-                }
-                disabled={confirmingAction}
-                className="bg-red-600 text-white px-5 py-2 rounded-xl hover:bg-red-700 disabled:cursor-not-allowed disabled:bg-gray-400"
-              >
-                {confirmingAction ? t('deleting') : t('deleteGroup')}
-              </button>
-            </section>
-          </div>
-        )}
-
-      {/* Confirmation modal */}
-      {confirmAction && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl p-6 max-w-md w-full">
-            <h2 className="text-xl font-semibold mb-2">{t('areYouSure')}</h2>
-
-            <p className="text-gray-600 mb-6">{confirmAction.message}</p>
-
-            <div className="flex justify-end gap-3">
-              <button
-                onClick={() => setConfirmAction(null)}
-                disabled={confirmingAction}
-                className="border px-5 py-2 rounded-xl hover:bg-gray-50 disabled:cursor-not-allowed disabled:bg-gray-100"
-              >
-                {t('cancel')}
-              </button>
-
-              <button
-                onClick={handleConfirm}
-                disabled={confirmingAction}
-                className="bg-red-600 text-white px-5 py-2 rounded-xl hover:bg-red-700 disabled:cursor-not-allowed disabled:bg-gray-400"
-              >
-                {confirmingAction ? t('deleting') : t('confirm')}
-              </button>
-            </div>
+            {group?.categories_enabled && spentByCategory.length > 0 && (
+              <section className="card">
+                <h2 className="card-title">{t('spentByCategory')}</h2>
+                <BarList rows={spentByCategory} />
+              </section>
+            )}
           </div>
         </div>
       )}
 
-      {settlementBalance && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl p-6 max-w-md w-full">
-            <h2 className="text-xl font-semibold mb-2">{t('settleBalance')}</h2>
+      {section === 'settings' && (
+        <div className="space-y-5">
+          <section className="card">
+            <h2 className="card-title mb-3">{t('inviteCode')}</h2>
 
-            <p className="text-gray-600 mb-1">
-              {settlementBalance.from_user_name} {t('owes')}{' '}
-              {settlementBalance.to_user_name}
+            <p className="mb-5 rounded-2xl bg-slate-50 py-4 text-center font-mono text-3xl font-bold tracking-[0.3em] text-slate-900">
+              {group?.invite_code || '------'}
             </p>
 
-            <p className="text-2xl font-bold mb-6">
-              {formatMoney(settlementBalance.amount)} ₸
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button onClick={copyInviteCode} className="btn btn-secondary">
+                <Copy size={18} />
+                {t('copyInviteCode')}
+              </button>
+
+              <button onClick={copyInviteLink} className="btn btn-primary">
+                <Share2 size={18} />
+                {isNative ? t('shareInviteLink') : t('copyInviteLink')}
+              </button>
+            </div>
+
+            <div className="mt-4 empty:hidden">
+              <FeedbackMessage feedback={inviteFeedback.feedback} />
+            </div>
+          </section>
+
+          <section className="card">
+            <h2 className="card-title mb-2">{t('expenseCategories')}</h2>
+            <p className="mb-5 text-sm leading-relaxed text-slate-500">
+              {t('expenseCategoriesDescription')}
             </p>
 
-            <div className="space-y-3 mb-5">
-              <label className="flex items-center gap-3 border rounded-xl p-3 cursor-pointer">
-                <input
-                  type="radio"
-                  name="settlementMode"
-                  value="full"
-                  checked={settlementMode === 'full'}
-                  onChange={() => setSettlementMode('full')}
-                />
-                <span className="font-medium">{t('fullAmount')}</span>
-              </label>
+            <label className="mb-5 flex cursor-pointer items-center justify-between gap-4 rounded-2xl bg-slate-50 p-4">
+              <span className="font-medium">{t('enableCategories')}</span>
+              <input
+                type="checkbox"
+                className="peer sr-only"
+                checked={categoriesEnabled}
+                onChange={(e) => setCategoriesEnabled(e.target.checked)}
+              />
+              <span className="relative h-7 w-12 shrink-0 rounded-full bg-slate-300 transition peer-checked:bg-emerald-600 after:absolute after:top-1 after:left-1 after:h-5 after:w-5 after:rounded-full after:bg-white after:shadow after:transition peer-checked:after:translate-x-5" />
+            </label>
 
-              <label className="flex items-center gap-3 border rounded-xl p-3 cursor-pointer">
-                <input
-                  type="radio"
-                  name="settlementMode"
-                  value="partial"
-                  checked={settlementMode === 'partial'}
-                  onChange={() => setSettlementMode('partial')}
-                />
-                <span className="font-medium">{t('partialAmount')}</span>
-              </label>
+            <button
+              onClick={saveGroupSettings}
+              disabled={savingSettings}
+              className="btn btn-primary w-full sm:w-auto"
+            >
+              {savingSettings ? t('saving') : t('saveSettings')}
+            </button>
+
+            <div className="mt-4 empty:hidden">
+              <FeedbackMessage feedback={settingsFeedback.feedback} />
+            </div>
+          </section>
+
+          <section className="card ring-red-100">
+            <h2 className="card-title mb-2">{t('groupSettings')}</h2>
+            <p className="mb-5 text-sm text-slate-500">{t('manageGroupActions')}</p>
+
+            <button
+              onClick={() =>
+                setConfirmAction({
+                  type: 'delete-group',
+                  message: t('deleteGroupConfirmation'),
+                })
+              }
+              disabled={confirmingAction}
+              className="btn btn-danger w-full sm:w-auto"
+            >
+              <Trash2 size={18} />
+              {confirmingAction ? t('deleting') : t('deleteGroup')}
+            </button>
+          </section>
+        </div>
+      )}
+
+      {/* Confirmation dialog */}
+      <Sheet
+        open={confirmAction !== null}
+        onClose={() => !confirmingAction && setConfirmAction(null)}
+      >
+        <h2 className="mb-2 text-xl font-semibold">{t('areYouSure')}</h2>
+        <p className="mb-6 text-slate-600">{confirmAction?.message}</p>
+
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            onClick={() => setConfirmAction(null)}
+            disabled={confirmingAction}
+            className="btn btn-secondary"
+          >
+            {t('cancel')}
+          </button>
+
+          <button
+            onClick={handleConfirm}
+            disabled={confirmingAction}
+            className="btn btn-danger"
+          >
+            {confirmingAction ? t('deleting') : t('confirm')}
+          </button>
+        </div>
+      </Sheet>
+
+      {/* Settle-up dialog */}
+      <Sheet
+        open={settlementBalance !== null}
+        onClose={() => !recordingSettlement && closeSettlementModal()}
+      >
+        {settlementBalance && (
+          <>
+            <h2 className="mb-4 text-xl font-semibold">{t('settleBalance')}</h2>
+
+            <div className="mb-5 flex items-center gap-3 rounded-2xl bg-slate-50 p-4">
+              <Avatar name={settlementBalance.from_user_name} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm text-slate-600">
+                  {settlementBalance.from_user_name} {t('owes')}{' '}
+                  {settlementBalance.to_user_name}
+                </p>
+                <p className="text-2xl font-bold">
+                  <Money value={settlementBalance.amount} />
+                </p>
+              </div>
+              <Avatar name={settlementBalance.to_user_name} />
+            </div>
+
+            <div className="mb-5 grid grid-cols-2 gap-2 rounded-2xl bg-slate-100 p-1">
+              {(['full', 'partial'] as SettlementMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  onClick={() => setSettlementMode(mode)}
+                  aria-pressed={settlementMode === mode}
+                  className={`h-10 rounded-xl text-sm font-semibold transition ${
+                    settlementMode === mode
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {mode === 'full' ? t('fullAmount') : t('partialAmount')}
+                </button>
+              ))}
             </div>
 
             {settlementMode === 'partial' && (
-              <div className="mb-6">
-                <label className="block text-sm font-medium mb-2">
-                  {t('amountToSettle')}
-                </label>
-
+              <div className="mb-5">
+                <label className="label">{t('amountToSettle')}</label>
                 <input
-                  className="border p-3 rounded-xl w-full"
+                  className="field"
                   type="number"
+                  inputMode="decimal"
                   min="0"
                   max={settlementBalance.amount}
                   placeholder={t('amountToSettle')}
@@ -1713,15 +1677,15 @@ export default function GroupWorkspace({ section }: Props) {
               </div>
             )}
 
-            <div className="mb-4">
+            <div className="mb-4 empty:hidden">
               <FeedbackMessage feedback={settlementFeedback.feedback} />
             </div>
 
-            <div className="flex justify-end gap-3">
+            <div className="grid grid-cols-2 gap-3">
               <button
                 onClick={closeSettlementModal}
                 disabled={recordingSettlement}
-                className="border px-5 py-2 rounded-xl hover:bg-gray-50 disabled:cursor-not-allowed disabled:bg-gray-100"
+                className="btn btn-secondary"
               >
                 {t('cancel')}
               </button>
@@ -1729,14 +1693,168 @@ export default function GroupWorkspace({ section }: Props) {
               <button
                 onClick={settleBalance}
                 disabled={recordingSettlement}
-                className="bg-black text-white px-5 py-2 rounded-xl hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400"
+                className="btn btn-primary"
               >
                 {recordingSettlement ? t('recording') : t('confirmSettlement')}
               </button>
             </div>
+          </>
+        )}
+      </Sheet>
+    </>
+  );
+}
+
+function BalanceRow({
+  balance,
+  owesLabel,
+  action,
+}: {
+  balance: Balance;
+  owesLabel: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center gap-3 rounded-2xl bg-red-50/70 p-3 ring-1 ring-red-100">
+      <Avatar name={balance.from_user_name} />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm text-slate-600">
+          <span className="font-semibold text-slate-900">{balance.from_user_name}</span>{' '}
+          {owesLabel}{' '}
+          <span className="font-semibold text-slate-900">{balance.to_user_name}</span>
+        </p>
+        <Money value={balance.amount} className="text-lg font-bold text-red-600" />
+      </div>
+      {action}
+    </div>
+  );
+}
+
+function SettlementRow({
+  from,
+  to,
+  amount,
+  paidLabel,
+}: {
+  from: string;
+  to: string;
+  amount: number;
+  paidLabel: string;
+}) {
+  return (
+    <div className="flex items-center gap-3 py-2">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700">
+        <ArrowLeftRight size={18} />
+      </span>
+      <p className="min-w-0 flex-1 truncate text-sm text-slate-600">
+        <span className="font-semibold text-slate-900">{from}</span> {paidLabel}{' '}
+        <span className="font-semibold text-slate-900">{to}</span>
+      </p>
+      <Money value={amount} className="font-semibold text-emerald-700" />
+    </div>
+  );
+}
+
+function SplitTypePicker({
+  value,
+  labels,
+  onChange,
+}: {
+  value: SplitType;
+  labels: Record<SplitType, string>;
+  onChange: (value: SplitType) => void;
+}) {
+  return (
+    <div className="grid grid-cols-3 gap-1 rounded-2xl bg-slate-100 p-1">
+      {(['equal', 'percentage', 'exact'] as SplitType[]).map((option) => (
+        <button
+          key={option}
+          type="button"
+          onClick={() => onChange(option)}
+          aria-pressed={value === option}
+          className={`h-10 truncate rounded-xl px-2 text-sm font-semibold transition ${
+            value === option
+              ? 'bg-white text-slate-900 shadow-sm'
+              : 'text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          {labels[option]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function SplitValuesEditor({
+  members,
+  splitType,
+  values,
+  onChange,
+}: {
+  members: User[];
+  splitType: SplitType;
+  values: Record<number, string>;
+  onChange: (values: Record<number, string>) => void;
+}) {
+  const total = members.reduce(
+    (sum, member) => sum + Number(values[member.id] || 0),
+    0
+  );
+
+  return (
+    <div className="space-y-2 rounded-2xl bg-slate-50 p-3">
+      {members.map((member) => (
+        <div key={member.id} className="flex items-center gap-3">
+          <Avatar name={member.name} size="sm" />
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+            {member.name}
+          </span>
+          <div className="relative w-32">
+            <input
+              className="field h-10 rounded-xl bg-white pr-8 text-right"
+              type="number"
+              inputMode="decimal"
+              placeholder="0"
+              value={values[member.id] || ''}
+              onChange={(e) =>
+                onChange({
+                  ...values,
+                  [member.id]: e.target.value,
+                })
+              }
+            />
+            <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-sm text-slate-400">
+              {splitType === 'percentage' ? '%' : '₸'}
+            </span>
           </div>
         </div>
-      )}
-    </>
+      ))}
+      <p className="pt-1 text-right text-xs font-medium text-slate-500 tabular-nums">
+        Σ {formatMoneyValue(total)} {splitType === 'percentage' ? '%' : '₸'}
+      </p>
+    </div>
+  );
+}
+
+function BarList({ rows }: { rows: { name: string; total: number }[] }) {
+  const max = Math.max(...rows.map((row) => row.total), 1);
+
+  return (
+    <div className="space-y-3">
+      {rows.map((row) => (
+        <div key={row.name}>
+          <div className="mb-1 flex items-center justify-between text-sm">
+            <span className="truncate font-medium text-slate-700">{row.name}</span>
+            <Money value={row.total} className="font-semibold" />
+          </div>
+          <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="h-full rounded-full bg-emerald-500"
+              style={{ width: `${(row.total / max) * 100}%` }}
+            />
+          </div>
+        </div>
+      ))}
+    </div>
   );
 }

@@ -13,12 +13,13 @@ export function FeedbackMessage({ feedback }: { feedback: Feedback }) {
 
   const styles =
     feedback.type === 'success'
-      ? 'border-green-200 bg-green-50 text-green-700'
-      : 'border-red-200 bg-red-50 text-red-700';
+      ? 'bg-emerald-50 text-emerald-800 ring-emerald-200'
+      : 'bg-red-50 text-red-700 ring-red-200';
 
   return (
     <p
-      className={`rounded-xl border px-4 py-3 text-sm transition-all duration-300 ease-out ${
+      role="status"
+      className={`rounded-2xl px-4 py-3 text-sm font-medium ring-1 ring-inset transition-all duration-300 ease-out ${
         feedback.visible
           ? 'translate-y-0 opacity-100'
           : '-translate-y-1 opacity-0'

@@ -12,6 +12,9 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Native app projects (they contain copies of the built web bundle).
+    "android/**",
+    "ios/**",
   ]),
 ]);
 
