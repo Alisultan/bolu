@@ -6,14 +6,27 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "build:mobile": "BUILD_TARGET=mobile next build && bash scripts/remove-sync-duplicates.sh && cap sync && bash scripts/remove-sync-duplicates.sh",
+    "android": "npm run build:mobile && cap run android",
+    "ios": "npm run build:mobile && cap run ios"
   },
   "dependencies": {
+    "@capacitor/android": "^9.0.0",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/clipboard": "^9.0.2",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "^9.0.0",
+    "@capacitor/share": "^9.0.2",
+    "lucide-react": "^1.86.0",
     "next": "16.2.9",
     "react": "19.2.4",
     "react-dom": "19.2.4"
   },
   "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@capacitor/cli": "^9.0.0",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",

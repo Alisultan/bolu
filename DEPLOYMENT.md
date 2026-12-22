@@ -33,6 +33,24 @@ Set these in Render:
 ```bash
 DATABASE_URL=postgresql://user:password@host:5432/database
 FRONTEND_URL=https://your-vercel-frontend-url.vercel.app
+SECRET_KEY=<long random value>
+```
+
+`SECRET_KEY` signs sign-in tokens. The Render Blueprint (`render.yaml`) generates
+it for you. Changing it signs everyone out. Without it the backend falls back to
+an insecure development key.
+
+Recommended free setup: database on Neon (Frankfurt region), backend on Render
+via **New → Blueprint** (uses `render.yaml`: free plan, Frankfurt), website on Vercel.
+
+### Groups from before sign-in
+
+Groups created before accounts existed have only by-name members. To get back in:
+sign up in the app, then join with the group's invite code and pick your name from
+the list. To see the codes:
+
+```bash
+python -m backend.list_groups
 ```
 
 Optional, only if you need to allow more than one deployed frontend:
