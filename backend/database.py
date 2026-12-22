@@ -8,8 +8,12 @@ DATABASE_URL = os.environ.get(
     "postgresql://alissultanabdirov@localhost/bolu_db",
 )
 
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+# Name the driver we install (psycopg2). Hosts hand out postgres:// or
+# postgresql:// URLs, and SQLAlchemy 2.1+ would look for psycopg 3 for those.
+for prefix in ("postgres://", "postgresql://"):
+    if DATABASE_URL.startswith(prefix):
+        DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL[len(prefix):]
+        break
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine)
